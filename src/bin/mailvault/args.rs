@@ -101,6 +101,9 @@ pub enum Command {
         /// Append into an existing PST (with cross-run deduplication when --dedup is set)
         #[arg(long)]
         append: bool,
+        /// Allow overwriting an existing destination file
+        #[arg(long)]
+        overwrite: bool,
         /// Simulate in memory without writing to disk (OverlayRimIO / SparseRimIO)
         #[arg(long)]
         dry_run: bool,
@@ -118,6 +121,9 @@ pub enum Command {
         output: PathBuf,
         #[arg(long)]
         append: bool,
+        /// Allow overwriting an existing destination file
+        #[arg(long)]
+        overwrite: bool,
         /// Simulate in memory without writing to disk
         #[arg(long)]
         dry_run: bool,
@@ -155,6 +161,9 @@ pub enum Command {
         src: PathBuf,
         #[arg(short = 'o', long)]
         output: PathBuf,
+        /// Allow overwriting an existing destination file
+        #[arg(long)]
+        overwrite: bool,
         /// Simulate in memory without writing to disk
         #[arg(long)]
         dry_run: bool,
@@ -167,6 +176,9 @@ pub enum Command {
         src: PathBuf,
         #[arg(short = 'o', long)]
         output: PathBuf,
+        /// Allow overwriting an existing destination file
+        #[arg(long)]
+        overwrite: bool,
         /// Target folder path inside PST when importing from MBOX/Maildir
         #[arg(long, default_value = "Inbox")]
         target_folder: String,

@@ -13,15 +13,30 @@ use crate::ui::format::print_banner;
 use crate::ui::progress::create_folder_progress;
 use crate::ui::table::print_archive_summary;
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     sources: &[PathBuf],
     output: &Path,
     append: bool,
+    overwrite: bool,
     dry_run: bool,
     name: String,
     filter: &FilterArgs,
     quiet: bool,
 ) -> MailResult<bool> {
+    if !dry_run {
+        let src_refs: Vec<&Path> = sources.iter().map(PathBuf::as_path).collect();
+        for s in &src_refs {
+            if fs_io::is_same_file(s, output) {
+                return Err(MailError::InvalidOperation(
+                    "destination path cannot be the same file as a source",
+                ));
+            }
+        }
+        if !append {
+            fs_io::ensure_safe_output(&src_refs, output, overwrite)?;
+        }
+    }
     let t0 = Instant::now();
     print_banner(quiet);
     if !quiet {
@@ -56,20 +71,31 @@ pub fn run(
             job = job.add_source(s);
         }
         job.run_with_progress(on_prog)?
-    } else {
-        let mut dst_io = if append && output.exists() {
-            fs_io::open_rw(output)?
-        } else {
-            fs_io::create_rw(output)?
-        };
+    } else if append && output.exists() {
+        let mut dst_io = fs_io::open_rw(output)?;
         let mut job = MergeJob::new(&mut dst_io)
             .filter(filter.to_filter())
-            .append(append)
+            .append(true)
             .display_name(name);
         for s in &mut src_ios {
             job = job.add_source(s);
         }
         job.run_with_progress(on_prog)?
+    } else {
+        let (staged, mut dst_io) = fs_io::StagedFile::create(output, overwrite)?;
+        let stats = {
+            let mut job = MergeJob::new(&mut dst_io)
+                .filter(filter.to_filter())
+                .append(false)
+                .display_name(name);
+            for s in &mut src_ios {
+                job = job.add_source(s);
+            }
+            job.run_with_progress(on_prog)?
+        };
+        drop(dst_io);
+        staged.commit()?;
+        stats
     };
     pb.finish_and_clear();
 

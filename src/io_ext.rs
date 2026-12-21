@@ -102,11 +102,107 @@ impl<R: RimRead + ?Sized> RimRead for PstBlockRimRead<'_, R> {
 /// Convenience file-opening helpers when `std` feature is enabled.
 #[cfg(feature = "std")]
 pub mod fs_io {
-    use std::fs::OpenOptions;
-    use std::path::Path;
+    use std::fs::{self, OpenOptions};
+    use std::path::{Path, PathBuf};
 
-    use crate::error::MailResult;
+    use crate::error::{MailError, MailResult};
     use rimio::{FileRimIO, ReadOnlyFileRimIO};
+
+    /// Sanitizes a single path segment (folder or attachment filename) against path traversal
+    /// (`.`, `..`), control characters, illegal filesystem characters, and Windows reserved device names.
+    pub fn sanitize_path_segment(raw: &str) -> String {
+        let mut s: String = raw
+            .chars()
+            .map(|c| {
+                if c.is_control()
+                    || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        while s.ends_with(['.', ' ']) {
+            s.pop();
+        }
+        let trimmed = s.trim();
+        if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+            return String::from("_");
+        }
+        let stem = trimmed
+            .split('.')
+            .next()
+            .unwrap_or(trimmed)
+            .to_ascii_uppercase();
+        if matches!(
+            stem.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        ) {
+            return format!("_{trimmed}");
+        }
+        trimmed.to_string()
+    }
+
+    /// Returns `true` if `a` and `b` refer to the same file path (canonicalized when possible).
+    pub fn is_same_file(a: &Path, b: &Path) -> bool {
+        if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+            return ca == cb;
+        }
+        let norm = |p: &Path| -> PathBuf {
+            if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
+                let pdir = if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
+                if let Ok(cp) = fs::canonicalize(pdir) {
+                    return cp.join(name);
+                }
+            }
+            p.to_path_buf()
+        };
+        norm(a) == norm(b)
+    }
+
+    /// Ensures `dst` does not point to any source file and refuses overwriting an existing file
+    /// unless `overwrite` is `true`.
+    pub fn ensure_safe_output(sources: &[&Path], dst: &Path, overwrite: bool) -> MailResult<()> {
+        for src in sources {
+            if is_same_file(src, dst) {
+                return Err(MailError::InvalidOperation(
+                    "destination path cannot be the same file as a source",
+                ));
+            }
+        }
+        if dst.exists() && !overwrite {
+            return Err(MailError::InvalidOperation(
+                "destination file already exists (pass --overwrite to replace it)",
+            ));
+        }
+        Ok(())
+    }
 
     /// Opens an existing `.pst` / `.ost` / `.mbox` file read-only via `ReadOnlyFileRimIO`.
     pub fn open_readonly(path: impl AsRef<Path>) -> MailResult<ReadOnlyFileRimIO> {
@@ -124,9 +220,94 @@ pub mod fs_io {
         Ok(FileRimIO::new(f))
     }
 
+    /// Creates a brand-new `.pst` / `.mbox` file for read-write, failing if it already exists.
+    pub fn create_new_rw(path: impl AsRef<Path>) -> MailResult<FileRimIO> {
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        Ok(FileRimIO::new(f))
+    }
+
     /// Opens an existing `.pst` file for read-write (incremental append / edit) via `FileRimIO`.
     pub fn open_rw(path: impl AsRef<Path>) -> MailResult<FileRimIO> {
         let f = OpenOptions::new().read(true).write(true).open(path)?;
         Ok(FileRimIO::new(f))
+    }
+
+    /// Writes output into an adjacent temporary file and atomically renames it into place on [`Self::commit`].
+    ///
+    /// If dropped without committing, the temporary file is automatically removed so the
+    /// destination is never left half-written.
+    pub struct StagedFile {
+        tmp_path: PathBuf,
+        dst_path: PathBuf,
+        overwrite: bool,
+        committed: bool,
+    }
+
+    impl StagedFile {
+        /// Creates a temporary sibling file for `dst` and returns `(StagedFile, FileRimIO)`.
+        pub fn create(dst: impl AsRef<Path>, overwrite: bool) -> MailResult<(Self, FileRimIO)> {
+            let dst_path = dst.as_ref().to_path_buf();
+            if dst_path.exists() && !overwrite {
+                return Err(MailError::InvalidOperation(
+                    "destination file already exists (pass --overwrite to replace it)",
+                ));
+            }
+            if let Some(parent) = dst_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            let pid = std::process::id();
+            let base_name = dst_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("mailvault");
+            let tmp_name = format!(".{base_name}.mailvault.tmp.{pid}");
+            let tmp_path = dst_path.with_file_name(tmp_name);
+            let io = create_rw(&tmp_path)?;
+            Ok((
+                Self {
+                    tmp_path,
+                    dst_path,
+                    overwrite,
+                    committed: false,
+                },
+                io,
+            ))
+        }
+
+        /// Path of the temporary staging file.
+        pub fn tmp_path(&self) -> &Path {
+            &self.tmp_path
+        }
+
+        /// Atomically moves the staged file into its final destination.
+        ///
+        /// Call this only *after* dropping the associated `FileRimIO` handle.
+        pub fn commit(mut self) -> MailResult<()> {
+            if self.dst_path.exists() {
+                if !self.overwrite {
+                    return Err(MailError::InvalidOperation(
+                        "destination file already exists (pass --overwrite to replace it)",
+                    ));
+                }
+                fs::remove_file(&self.dst_path)?;
+            }
+            fs::rename(&self.tmp_path, &self.dst_path)?;
+            self.committed = true;
+            Ok(())
+        }
+    }
+
+    impl Drop for StagedFile {
+        fn drop(&mut self) {
+            if !self.committed {
+                let _ = fs::remove_file(&self.tmp_path);
+            }
+        }
     }
 }

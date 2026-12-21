@@ -16,10 +16,14 @@ use crate::ui::table::print_archive_summary;
 pub fn run(
     src: &Path,
     output: &Path,
+    overwrite: bool,
     dry_run: bool,
     filter: &FilterArgs,
     quiet: bool,
 ) -> MailResult<bool> {
+    if !dry_run {
+        fs_io::ensure_safe_output(&[src], output, overwrite)?;
+    }
     let t0 = Instant::now();
     print_banner(quiet);
     let in_size = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
@@ -49,10 +53,13 @@ pub fn run(
             .filter(filter.to_filter())
             .run_with_progress(on_prog)?
     } else {
-        let mut dst_io = fs_io::create_rw(output)?;
-        CompactJob::new(&mut src_io, &mut dst_io)
+        let (staged, mut dst_io) = fs_io::StagedFile::create(output, overwrite)?;
+        let stats = CompactJob::new(&mut src_io, &mut dst_io)
             .filter(filter.to_filter())
-            .run_with_progress(on_prog)?
+            .run_with_progress(on_prog)?;
+        drop(dst_io);
+        staged.commit()?;
+        stats
     };
     pb.finish_and_clear();
 

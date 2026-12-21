@@ -2,7 +2,7 @@
 
 **MailVault** is a fast, pure-Rust engine and CLI for **reading, creating, archiving, merging, splitting, compacting, converting, and verifying** Microsoft Outlook `.pst` / `.ost`, `.eml`, `.mbox`, and `Maildir` mail archives — **without ever touching Outlook, MAPI COM, or Windows APIs**.
 
-Designed from the ground up for **O(1)-RAM streaming**, multi-gigabyte archives (> 4 GiB), cross-platform portability (Linux, macOS, Windows), and constrained environments (`no_std + alloc`, WebAssembly), powered by [`rimio`](https://crates.io/crates/rimio).
+Designed from the ground up for **bounded-memory streaming**, multi-gigabyte archives (> 4 GiB), cross-platform portability (Linux, macOS, Windows), and constrained environments (`no_std + alloc`, WebAssembly), powered by [`rimio`](https://crates.io/crates/rimio).
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Pure Rust](https://img.shields.io/badge/rust-100%25%20pure-orange.svg)](#)
@@ -21,10 +21,10 @@ Designed from the ground up for **O(1)-RAM streaming**, multi-gigabyte archives 
 - **Full Read + Write `.pst` (Unicode v23) & Read `.ost` 2013–365 (v36)**:
   - Complete `[MS-PST]` NDB (`AMap`/`PMap`/`FMap`/`FPMap` beyond 4 GiB, CoW `BBT`/`NBT`, `XBLOCK`/`XXBLOCK`, block GC) + LTP (`HeapOnNode`, `BTH`, `PropertyContext`, `TableContext`) + MAPI stack.
   - Real-world Outlook 365 `.ost` v36 support: `"SO"` client magic, 4 KiB pages (24-byte trailers), 512-byte aligned 64 KiB blocks with transparent zlib decompression (`miniz_oxide`), and 14-bit HID addressing.
-- **O(1)-RAM Streaming & Fast Pre-Filtering**:
-  - Streams messages one by one directly to NDB storage (`add_message_deferred` + chunked `Contents Table` commits) — archive, merge, or split 20 GiB mailboxes with constant memory.
+- **Bounded-Memory Streaming & Fast Pre-Filtering**:
+  - Processes messages one by one directly to NDB storage (`add_message_deferred` + chunked `Contents Table` commits) without loading full archives into RAM (BBT/NBT indexes and optional deduplication keys stay in memory).
   - PC-only lightweight pre-filtering (`MessageSummary`) skips filtered-out and duplicate messages **before** reading a single attachment block.
-  - Zero-copy `PstBlockRimRead` (`RimRead`) streams multi-megabyte attachments one leaf block at a time.
+  - `PstBlockRimRead` (`RimRead`) provides leaf-by-leaf streaming over multi-megabyte NDB block trees.
 - **Resilient Recovery & Dry-Run**:
   - `--skip-corrupted` (`MailFilter::skip_corrupted(true)`) rescues every healthy message from damaged `.pst`/`.ost` files and reports `messages_failed`.
   - Native `OverlayRimIO` support for zero-write in-memory `--dry-run` simulations.
@@ -116,7 +116,7 @@ cargo install mailvault
 Common filter flags supported across `archive`, `merge`, `split`, `compact`, `convert`, and `extract`:
 `--year`, `--folder`, `--exclude`, `--sender`, `--subject`, `--has-attachments`, `--unread-only`, `--dedup`, `--skip-corrupted`.
 
-Global & execution flags: `--dry-run` (in-memory simulation on `archive`/`merge`/`compact` via `OverlayRimIO`), `--fast` (header/map/index verification on `check`), and `-q`/`--quiet` (suppress progress bars & spinners).
+Global & execution flags: `--overwrite` (non-destructive by default with atomic `.tmp` staging & same-file protection), `--dry-run` (in-memory simulation on `archive`/`merge`/`compact` via `OverlayRimIO`), `--fast` (structural check on `check`), and `-q`/`--quiet` (suppress progress bars & spinners).
 
 ---
 

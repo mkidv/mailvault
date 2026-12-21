@@ -189,8 +189,10 @@ pub struct NdbStore<'a, IO: RimIO + ?Sized> {
     pub amap: AMapManager,
     pub bbt: BTreeMap<u64, BbtEntry>,
     pub nbt: BTreeMap<u32, NbtEntry>,
-    /// Old B-Tree page offsets from when the store was opened (freed upon flush).
+    /// Old B-Tree page offsets from the last committed snapshot (reclaimed only after next Header commit).
     old_btree_pages: Vec<u64>,
+    /// Data/subnode block regions released during the current transaction (reclaimed only after Header commit).
+    deferred_free_regions: Vec<(u64, usize)>,
     dirty: bool,
 }
 
@@ -212,6 +214,7 @@ impl<'a, IO: RimIO + ?Sized> NdbStore<'a, IO> {
             bbt: BTreeMap::new(),
             nbt: BTreeMap::new(),
             old_btree_pages: Vec::new(),
+            deferred_free_regions: Vec::new(),
             dirty: true,
         })
     }
@@ -243,6 +246,7 @@ impl<'a, IO: RimIO + ?Sized> NdbStore<'a, IO> {
             bbt,
             nbt,
             old_btree_pages,
+            deferred_free_regions: Vec::new(),
             dirty: false,
         })
     }
@@ -574,7 +578,9 @@ impl<'a, IO: RimIO + ?Sized> NdbStore<'a, IO> {
         };
         if should_free && let Some(removed) = self.bbt.remove(&key) {
             let disk_size = block_disk_size(removed.cb as usize);
-            self.amap.free_region(removed.bref.ib, disk_size);
+            // Defer AMap release until after the new Header is durably committed (true CoW)
+            self.deferred_free_regions
+                .push((removed.bref.ib, disk_size));
         }
     }
 
@@ -636,33 +642,28 @@ impl<'a, IO: RimIO + ?Sized> NdbStore<'a, IO> {
         self.release_single_block(bid);
     }
 
-    /// Flushes all pending changes atomically:
-    /// 1. Frees previous B-Tree pages (CoW).
-    /// 2. Writes new balanced BBT and NBT trees.
-    /// 3. Flushes all dirty AMap pages (and extends storage via `RimIOSetLen`).
+    /// Flushes all pending changes with Copy-on-Write crash safety:
+    /// 1. Writes new balanced BBT and NBT trees onto disjoint offsets (never overwriting old roots).
+    /// 2. Frees previous B-Tree pages in AMap only *after* new trees are written.
+    /// 3. Flushes all dirty AMap/PMap/FMap/FPMap pages.
     /// 4. Updates `ROOT` (`ibFileEof`, `ibAMapLast`, `cbAMapFree`, `brefNBT`, `brefBBT`, `fAMapValid = 2`)
-    ///    and writes the Header with recomputed `dwCRCPartial` and `dwCRCFull`.
+    ///    and atomically commits the Header with recomputed `dwCRCPartial` and `dwCRCFull`.
     pub fn flush(&mut self) -> PstResult<()> {
         if !self.dirty {
             return Ok(());
         }
 
-        // Free old B-Tree pages before allocating new ones
-        let old_pages = core::mem::take(&mut self.old_btree_pages);
-        for ib in old_pages {
-            self.amap.free_region(ib, AMAP_PAGE_SIZE);
-        }
-
-        // Ensure storage covers current AMap before writing B-Tree pages
+        // Ensure storage covers current AMap before writing new B-Tree pages
         let eof = self.amap.file_eof();
         if self.io.total_size().unwrap_or(0) < eof {
             self.io.write_at(eof - 1, &[0])?;
         }
 
+        // Write new BBT/NBT trees while old B-Tree pages are STILL marked allocated (true CoW)
         let bref_bbt = write_bbt(self.io, &mut self.header, &mut self.amap, &self.bbt)?;
         let bref_nbt = write_nbt(self.io, &mut self.header, &mut self.amap, &self.nbt)?;
 
-        // Record the new B-Tree pages so a subsequent flush can reclaim them
+        // Collect the new B-Tree pages so a subsequent flush can reclaim them
         let mut new_pages =
             collect_btree_page_offsets(self.io, bref_bbt, PTYPE_BBT, PstFormat::Unicode23)?;
         new_pages.extend(collect_btree_page_offsets(
@@ -671,12 +672,12 @@ impl<'a, IO: RimIO + ?Sized> NdbStore<'a, IO> {
             PTYPE_NBT,
             PstFormat::Unicode23,
         )?);
-        self.old_btree_pages = new_pages;
 
-        // Flush all AMap/PMap/FMap/FPMap pages and extend file to exact AMap coverage
+        // Flush all AMap/PMap/FMap/FPMap pages BEFORE header commit while old roots & blocks
+        // remain marked allocated (so a crash before header commit leaves the old snapshot 100% intact).
         self.amap.flush(self.io)?;
 
-        // Update inline HEADER.rgbFM and ROOT, then write Header
+        // Update inline HEADER.rgbFM and ROOT, then atomically commit Header
         self.header.rgb_fm = self.amap.build_header_rgb_fm();
         self.header.root.ib_file_eof = self.amap.file_eof();
         self.header.root.ib_amap_last = self.amap.ib_amap_last();
@@ -688,6 +689,17 @@ impl<'a, IO: RimIO + ?Sized> NdbStore<'a, IO> {
 
         self.header.write_to(self.io)?;
         self.io.flush()?;
+
+        // Only AFTER the new Header is durably committed, reclaim old B-Tree pages & released blocks
+        // in AMap for subsequent transactions.
+        let old_pages = core::mem::replace(&mut self.old_btree_pages, new_pages);
+        for ib in old_pages {
+            self.amap.free_region(ib, AMAP_PAGE_SIZE);
+        }
+        for (ib, sz) in core::mem::take(&mut self.deferred_free_regions) {
+            self.amap.free_region(ib, sz);
+        }
+
         self.dirty = false;
         Ok(())
     }

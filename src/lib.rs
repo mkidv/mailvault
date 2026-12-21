@@ -48,7 +48,8 @@ pub use jobs::{ExtractStats, extract_attachments};
 pub use maildir::{maildir_to_pst, pst_to_maildir};
 pub use mapi::{
     FolderInfo, MapiAppointment, MapiAttachment, MapiContact, MapiMessage, MapiRecipient,
-    MapiStore, MapiStoreMut, MapiTask, RecipientType, decompress_rtf, extract_html_from_rtf,
+    MapiStore, MapiStoreMut, MapiTask, ReadMode, RecipientType, decompress_rtf,
+    extract_html_from_rtf,
 };
 pub use mbox::{format_mbox_entry, split_mbox_bytes};
 #[cfg(feature = "std")]
@@ -62,8 +63,8 @@ pub mod prelude {
         CheckSeverity, CompactJob, CryptMethod, EmlChecker, FolderInfo, MailChecker, MailError,
         MailFilter, MailResult, MapiAppointment, MapiAttachment, MapiContact, MapiMessage,
         MapiRecipient, MapiStore, MapiStoreMut, MapiTask, MergeJob, MessageSummary,
-        PstBlockRimRead, PstChecker, PstError, PstFilter, PstResult, RecipientType, SplitJob,
-        SplitPartStats, SplitStats, SplitStrategy, compact_pst, compact_pst_with_filter,
+        PstBlockRimRead, PstChecker, PstError, PstFilter, PstResult, ReadMode, RecipientType,
+        SplitJob, SplitPartStats, SplitStats, SplitStrategy, compact_pst, compact_pst_with_filter,
         compact_pst_with_progress, decompress_rtf, deduplicate_pst, eml_to_pst,
         extract_html_from_rtf, format_mbox_entry, merge_psts, merge_psts_with_progress,
         message_dedup_key, ost_to_pst, ost_to_pst_with_progress, parse_eml, pst_to_eml,

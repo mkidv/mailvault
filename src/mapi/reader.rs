@@ -25,6 +25,16 @@ pub struct MessageHeader {
     pub size: u32,
 }
 
+/// Controls how [`MapiStore`] reacts to corrupted recipient tables, attachments, or embedded messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReadMode {
+    /// Fail immediately on any unreadable recipient table, attachment, or embedded message (default).
+    #[default]
+    Strict,
+    /// Skip unreadable sub-items and recover as much of the message as possible.
+    BestEffort,
+}
+
 /// Read-only MAPI Store over any `RimRead` storage (`.pst` v23 and `.ost` v23/v36).
 pub struct MapiStore<'a, R: RimRead + ?Sized> {
     pub ndb: NdbReader<'a, R>,
@@ -33,6 +43,7 @@ pub struct MapiStore<'a, R: RimRead + ?Sized> {
     pub ipm_subtree_nid: u32,
     pub wastebasket_nid: Option<u32>,
     pub finder_nid: Option<u32>,
+    pub read_mode: ReadMode,
 }
 
 impl<'a, R: RimRead + ?Sized> MapiStore<'a, R> {
@@ -75,7 +86,19 @@ impl<'a, R: RimRead + ?Sized> MapiStore<'a, R> {
             ipm_subtree_nid,
             wastebasket_nid,
             finder_nid,
+            read_mode: ReadMode::Strict,
         })
+    }
+
+    /// Configures how sub-item read errors (recipients, attachments, embedded messages) are handled.
+    pub fn with_read_mode(mut self, mode: ReadMode) -> Self {
+        self.read_mode = mode;
+        self
+    }
+
+    /// Sets [`Self::read_mode`] in place.
+    pub fn set_read_mode(&mut self, mode: ReadMode) {
+        self.read_mode = mode;
     }
 
     /// Reads folder metadata for `folder_nid`.
@@ -271,35 +294,42 @@ impl<'a, R: RimRead + ?Sized> MapiStore<'a, R> {
         let mut recipients = Vec::new();
         if let Some(recip_sl) = subnodes.get(&NID_RECIPIENT_TABLE)
             && recip_sl.bid_data != 0
-            && let Ok(tc) =
-                TableContext::read_from_reader(&mut self.ndb, recip_sl.bid_data, recip_sl.bid_sub)
         {
-            for row in tc.rows {
-                let rtype = row
-                    .get_u32(PR_RECIPIENT_TYPE)
-                    .map(RecipientType::from_mapi)
-                    .unwrap_or(RecipientType::To);
-                let display_name = row
-                    .cols
-                    .get(&PR_DISPLAY_NAME)
-                    .and_then(|p| decode_prop_string(p.prop_type, &p.data))
-                    .unwrap_or_default();
-                let email_address = row
-                    .cols
-                    .get(&PR_EMAIL_ADDRESS)
-                    .and_then(|p| decode_prop_string(p.prop_type, &p.data))
-                    .unwrap_or_default();
-                let addr_type = row
-                    .cols
-                    .get(&PR_ADDRTYPE)
-                    .and_then(|p| decode_prop_string(p.prop_type, &p.data))
-                    .unwrap_or_else(|| String::from("SMTP"));
-                recipients.push(MapiRecipient {
-                    recipient_type: rtype,
-                    display_name,
-                    email_address,
-                    addr_type,
-                });
+            let tc_res =
+                TableContext::read_from_reader(&mut self.ndb, recip_sl.bid_data, recip_sl.bid_sub);
+            let tc_opt = match tc_res {
+                Ok(tc) => Some(tc),
+                Err(_) if self.read_mode == ReadMode::BestEffort => None,
+                Err(e) => return Err(e),
+            };
+            if let Some(tc) = tc_opt {
+                for row in tc.rows {
+                    let rtype = row
+                        .get_u32(PR_RECIPIENT_TYPE)
+                        .map(RecipientType::from_mapi)
+                        .unwrap_or(RecipientType::To);
+                    let display_name = row
+                        .cols
+                        .get(&PR_DISPLAY_NAME)
+                        .and_then(|p| decode_prop_string(p.prop_type, &p.data))
+                        .unwrap_or_default();
+                    let email_address = row
+                        .cols
+                        .get(&PR_EMAIL_ADDRESS)
+                        .and_then(|p| decode_prop_string(p.prop_type, &p.data))
+                        .unwrap_or_default();
+                    let addr_type = row
+                        .cols
+                        .get(&PR_ADDRTYPE)
+                        .and_then(|p| decode_prop_string(p.prop_type, &p.data))
+                        .unwrap_or_else(|| String::from("SMTP"));
+                    recipients.push(MapiRecipient {
+                        recipient_type: rtype,
+                        display_name,
+                        email_address,
+                        addr_type,
+                    });
+                }
             }
         }
 
@@ -307,21 +337,38 @@ impl<'a, R: RimRead + ?Sized> MapiStore<'a, R> {
         let mut attachments = Vec::new();
         if let Some(att_tbl_sl) = subnodes.get(&NID_ATTACHMENT_TABLE)
             && att_tbl_sl.bid_data != 0
-            && let Ok(tc) = TableContext::read_from_reader(
+        {
+            let tc_res = TableContext::read_from_reader(
                 &mut self.ndb,
                 att_tbl_sl.bid_data,
                 att_tbl_sl.bid_sub,
-            )
-        {
-            for row in tc.rows {
-                let att_nid = row.row_id;
-                if let Some(att_sl) = subnodes.get(&att_nid)
-                    && let Ok(att_pc) = PropertyContext::read_from_reader(
+            );
+            let tc_opt = match tc_res {
+                Ok(tc) => Some(tc),
+                Err(_) if self.read_mode == ReadMode::BestEffort => None,
+                Err(e) => return Err(e),
+            };
+            if let Some(tc) = tc_opt {
+                for row in tc.rows {
+                    let att_nid = row.row_id;
+                    let Some(att_sl) = subnodes.get(&att_nid) else {
+                        if self.read_mode == ReadMode::Strict {
+                            return Err(PstError::Corrupted(
+                                "attachment table references missing subnode",
+                            ));
+                        }
+                        continue;
+                    };
+                    let att_pc = match PropertyContext::read_from_reader(
                         &mut self.ndb,
                         att_sl.bid_data,
                         att_sl.bid_sub,
-                    )
-                {
+                    ) {
+                        Ok(pc) => pc,
+                        Err(_) if self.read_mode == ReadMode::BestEffort => continue,
+                        Err(e) => return Err(e),
+                    };
+
                     let method = att_pc.get_u32(PR_ATTACH_METHOD).unwrap_or(ATTACH_BY_VALUE);
                     let filename = att_pc
                         .get_string(PR_ATTACH_LONG_FILENAME)
@@ -349,16 +396,22 @@ impl<'a, R: RimRead + ?Sized> MapiStore<'a, R> {
                             && obj_bytes.len() >= 4
                         {
                             let emb_nid = u32::from_le_bytes(obj_bytes[0..4].try_into().unwrap());
-                            if let Ok(att_subs) = self.ndb.read_subnodes(att_sl.bid_sub)
-                                && let Some(emb_sl) = att_subs.get(&emb_nid)
-                                && let Ok(emb_msg) = self.read_message_from_bids(
-                                    emb_nid,
-                                    emb_sl.bid_data,
-                                    emb_sl.bid_sub,
-                                    depth + 1,
-                                )
-                            {
-                                embedded = Some(Box::new(emb_msg));
+                            let emb_res =
+                                self.ndb.read_subnodes(att_sl.bid_sub).and_then(|att_subs| {
+                                    let emb_sl = att_subs
+                                        .get(&emb_nid)
+                                        .ok_or(PstError::NotFound("embedded message subnode"))?;
+                                    self.read_message_from_bids(
+                                        emb_nid,
+                                        emb_sl.bid_data,
+                                        emb_sl.bid_sub,
+                                        depth + 1,
+                                    )
+                                });
+                            match emb_res {
+                                Ok(emb_msg) => embedded = Some(Box::new(emb_msg)),
+                                Err(_) if self.read_mode == ReadMode::BestEffort => {}
+                                Err(e) => return Err(e),
                             }
                         }
                         attachments.push(MapiAttachment {

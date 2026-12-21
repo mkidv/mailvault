@@ -18,6 +18,7 @@ use crate::ui::table::print_archive_summary;
 pub fn run(
     src: &Path,
     output: &Path,
+    overwrite: bool,
     target_folder: &str,
     filter: &FilterArgs,
     quiet: bool,
@@ -46,33 +47,48 @@ pub fn run(
 
     let spinner = create_spinner("Converting messages...", quiet);
     let stats = if (src_ext == "pst" || src_ext == "ost") && dst_ext == "mbox" {
+        fs_io::ensure_safe_output(&[src], output, overwrite)?;
         let mut src_io = fs_io::open_readonly(src)?;
-        let mut w = BufWriter::new(File::create(output)?);
-        pst_to_mbox(&mut src_io, &mut w, &flt)?
+        let (staged, _unused) = fs_io::StagedFile::create(output, overwrite)?;
+        drop(_unused);
+        let stats = {
+            let mut w = BufWriter::new(File::create(staged.tmp_path())?);
+            pst_to_mbox(&mut src_io, &mut w, &flt)?
+        };
+        staged.commit()?;
+        stats
     } else if (src_ext == "pst" || src_ext == "ost") && dst_ext.is_empty() {
         let mut src_io = fs_io::open_readonly(src)?;
         pst_to_maildir(&mut src_io, output, &flt)?
     } else if src_ext == "mbox" && dst_ext == "pst" {
+        fs_io::ensure_safe_output(&[src], output, overwrite)?;
         let mut r = BufReader::new(File::open(src)?);
-        let mut dst_io = fs_io::create_rw(output)?;
-        mbox_to_pst(
+        let (staged, mut dst_io) = fs_io::StagedFile::create(output, overwrite)?;
+        let stats = mbox_to_pst(
             &mut r,
             &mut dst_io,
             target_folder,
             false,
             "Imported MBOX",
             CryptMethod::Permute,
-        )?
+        )?;
+        drop(dst_io);
+        staged.commit()?;
+        stats
     } else if src.is_dir() && dst_ext == "pst" {
-        let mut dst_io = fs_io::create_rw(output)?;
-        maildir_to_pst(
+        fs_io::ensure_safe_output(&[src], output, overwrite)?;
+        let (staged, mut dst_io) = fs_io::StagedFile::create(output, overwrite)?;
+        let stats = maildir_to_pst(
             src,
             &mut dst_io,
             target_folder,
             false,
             "Imported Maildir",
             CryptMethod::Permute,
-        )?
+        )?;
+        drop(dst_io);
+        staged.commit()?;
+        stats
     } else {
         spinner.finish_and_clear();
         return Err(MailError::InvalidOperation(

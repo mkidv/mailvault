@@ -13,15 +13,27 @@ use crate::ui::format::print_banner;
 use crate::ui::progress::create_folder_progress;
 use crate::ui::table::print_archive_summary;
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     src: &Path,
     dst: &Path,
     append: bool,
+    overwrite: bool,
     dry_run: bool,
     name: String,
     filter: &FilterArgs,
     quiet: bool,
 ) -> MailResult<bool> {
+    if !dry_run {
+        if fs_io::is_same_file(src, dst) {
+            return Err(MailError::InvalidOperation(
+                "destination path cannot be the same file as source",
+            ));
+        }
+        if !append {
+            fs_io::ensure_safe_output(&[src], dst, overwrite)?;
+        }
+    }
     let t0 = Instant::now();
     print_banner(quiet);
     if !quiet {
@@ -61,17 +73,23 @@ pub fn run(
                 .display_name(name)
                 .run_with_progress(on_prog)?
         }
-    } else {
-        let mut dst_io = if append && dst.exists() {
-            fs_io::open_rw(dst)?
-        } else {
-            fs_io::create_rw(dst)?
-        };
+    } else if append && dst.exists() {
+        let mut dst_io = fs_io::open_rw(dst)?;
         ArchiveJob::new(&mut src_io, &mut dst_io)
             .filter(filter.to_filter())
-            .append(append)
+            .append(true)
             .display_name(name)
             .run_with_progress(on_prog)?
+    } else {
+        let (staged, mut dst_io) = fs_io::StagedFile::create(dst, overwrite)?;
+        let stats = ArchiveJob::new(&mut src_io, &mut dst_io)
+            .filter(filter.to_filter())
+            .append(false)
+            .display_name(name)
+            .run_with_progress(on_prog)?;
+        drop(dst_io);
+        staged.commit()?;
+        stats
     };
     pb.finish_and_clear();
 

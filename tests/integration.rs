@@ -573,3 +573,137 @@ fn test_delete_compact_unique_record_key_and_checker_corruption() {
     assert!(rep.has_errors());
     assert!(rep.findings.iter().any(|f| f.code == "PST.HEADER"));
 }
+
+#[test]
+fn test_cow_crash_safety_read_mode_and_path_hardening() {
+    // 1. CoW crash-safety during append flush: fail right when header (offset 0) is about to be committed
+    struct FailOnHeaderWrite<'a, IO: RimIO + ?Sized> {
+        inner: &'a mut IO,
+        fail_header: bool,
+    }
+    impl<IO: RimIO + ?Sized> RimRead for FailOnHeaderWrite<'_, IO> {
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> RimIOResult {
+            self.inner.read_at(offset, buf)
+        }
+        fn total_size(&mut self) -> RimIOResult<u64> {
+            self.inner.total_size()
+        }
+    }
+    impl<IO: RimIO + ?Sized> RimWrite for FailOnHeaderWrite<'_, IO> {
+        fn write_at(&mut self, offset: u64, data: &[u8]) -> RimIOResult {
+            if self.fail_header && offset == 0 {
+                return Err(RimIOError::Other("simulated crash before header commit"));
+            }
+            self.inner.write_at(offset, data)
+        }
+        fn flush(&mut self) -> RimIOResult {
+            self.inner.flush()
+        }
+    }
+    impl<IO: RimIO + ?Sized> RimIO for FailOnHeaderWrite<'_, IO> {
+        fn set_offset(&mut self, offset: u64) -> u64 {
+            self.inner.set_offset(offset)
+        }
+        fn partition_offset(&self) -> u64 {
+            self.inner.partition_offset()
+        }
+    }
+
+    let mut io = SparseRimIO::new(4 * 1024 * 1024);
+    let att_msg_nid: u32;
+    {
+        let mut s = MapiStoreMut::create(&mut io, "Crash Safe", CryptMethod::Permute).unwrap();
+        let inbox = s.inbox_nid.unwrap();
+        att_msg_nid = s
+            .add_message(
+                inbox,
+                &MapiMessage::new("Original Mail")
+                    .body_plain("Must survive crash")
+                    .attachment(MapiAttachment::new(
+                        "doc.txt",
+                        "text/plain",
+                        b"payload".to_vec(),
+                    )),
+            )
+            .unwrap();
+        s.flush().unwrap();
+    }
+
+    {
+        let mut faulty = FailOnHeaderWrite {
+            inner: &mut io,
+            fail_header: true,
+        };
+        let mut s = MapiStoreMut::open_append(&mut faulty).unwrap();
+        let inbox = s.inbox_nid.unwrap();
+        s.add_message(inbox, &MapiMessage::new("Uncommitted Mail"))
+            .unwrap();
+        assert!(s.flush().is_err());
+    }
+
+    // Old roots must remain 100% intact and readable after simulated crash before header commit
+    assert_checker_clean(&mut io);
+    {
+        let mut r = MapiStore::open(&mut io).unwrap();
+        let msg = r.read_message(att_msg_nid).unwrap();
+        assert_eq!(msg.subject, "Original Mail");
+        assert_eq!(msg.attachments.len(), 1);
+    }
+
+    // 2. ReadMode::Strict vs ReadMode::BestEffort on corrupted attachment subnode
+    let att_ib = {
+        let mut r = mailvault::ndb::NdbReader::open(&mut io).unwrap();
+        let ne = *r.get_node(att_msg_nid).unwrap();
+        let subs = r.read_subnodes(ne.bid_sub).unwrap();
+        let att_sl = subs
+            .get(&mailvault::mapi::props::NID_ATTACHMENT_TABLE)
+            .unwrap();
+        r.bbt.get(&(att_sl.bid_data & !1)).unwrap().bref.ib
+    };
+    let mut byte = [0u8; 1];
+    io.read_at(att_ib, &mut byte).unwrap();
+    byte[0] ^= 0xFF;
+    io.write_at(att_ib, &byte).unwrap();
+
+    {
+        let mut strict = MapiStore::open(&mut io).unwrap();
+        assert!(strict.read_message(att_msg_nid).is_err());
+    }
+    {
+        let mut best = MapiStore::open(&mut io)
+            .unwrap()
+            .with_read_mode(ReadMode::BestEffort);
+        let msg = best.read_message(att_msg_nid).unwrap();
+        assert_eq!(msg.subject, "Original Mail");
+        assert!(msg.attachments.is_empty());
+    }
+
+    // 3. Non-destructive output, StagedFile cleanup, path sanitization & sender-aware dedup
+    let dir = tempfile::tempdir().unwrap();
+    let existing = dir.path().join("a.pst");
+    std::fs::write(&existing, b"keep").unwrap();
+    assert!(fs_io::ensure_safe_output(&[existing.as_path()], &existing, true).is_err());
+    assert!(fs_io::ensure_safe_output(&[], &existing, false).is_err());
+    assert!(fs_io::ensure_safe_output(&[], &existing, true).is_ok());
+
+    let staged_dst = dir.path().join("uncommitted.pst");
+    let tmp_path = {
+        let (staged, _io) = fs_io::StagedFile::create(&staged_dst, false).unwrap();
+        staged.tmp_path().to_path_buf()
+    };
+    assert!(!tmp_path.exists());
+    assert!(!staged_dst.exists());
+
+    assert_eq!(fs_io::sanitize_path_segment(".."), "_");
+    assert_eq!(fs_io::sanitize_path_segment("."), "_");
+    assert_eq!(fs_io::sanitize_path_segment("CON.txt"), "_CON.txt");
+    assert_eq!(fs_io::sanitize_path_segment("../evil/a:b"), ".._evil_a_b");
+
+    let m_a = MapiMessage::new("OK")
+        .sender("Alice", "alice@mki.dev")
+        .sent_at_unix(1_710_000_000);
+    let m_b = MapiMessage::new("OK")
+        .sender("Bob", "bob@mki.dev")
+        .sent_at_unix(1_710_000_000);
+    assert_ne!(message_dedup_key(&m_a), message_dedup_key(&m_b));
+}

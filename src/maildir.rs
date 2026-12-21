@@ -44,18 +44,8 @@ pub fn pst_to_maildir<R: RimRead + ?Sized>(
 
         let mut dir = PathBuf::from(base);
         for seg in folder_path.split('/') {
-            let clean: String = seg
-                .chars()
-                .map(|c| {
-                    if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
-                        '_'
-                    } else {
-                        c
-                    }
-                })
-                .collect();
-            if !clean.is_empty() {
-                dir.push(clean);
+            if !seg.is_empty() {
+                dir.push(crate::io_ext::fs_io::sanitize_path_segment(seg));
             }
         }
         let cur_dir = dir.join("cur");

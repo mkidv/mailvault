@@ -5,6 +5,21 @@ All notable changes to **MailVault** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Non-Destructive Output & Atomic Staging (`fs_io`, CLI)**:
+  - `fs_io::is_same_file`, `fs_io::ensure_safe_output`, `fs_io::create_new_rw`, and `fs_io::StagedFile` (writes to an adjacent `.tmp` file and atomically renames on commit, removing the `.tmp` on drop).
+  - Explicit `--overwrite` flag on `archive`, `merge`, `compact`, and `convert` (refuses to overwrite existing files or source files by default).
+- **Configurable Read Strictness (`ReadMode`)**:
+  - `ReadMode::Strict` (default) now propagates recipient-table, attachment, and embedded-message read errors instead of silently returning incomplete messages; `ReadMode::BestEffort` opts into partial message recovery.
+- **Path Traversal Hardening (`fs_io::sanitize_path_segment`)**:
+  - Neutralizes `.`, `..`, control characters, illegal path characters, and Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1-9`, `LPT1-9`) in `extract_attachments` and `pst_to_maildir`, with output-directory confinement checks.
+
+### Fixed
+- **Copy-on-Write Crash Safety (`NdbStore::flush`)**: Previous BBT/NBT pages are now freed in `AMap` only *after* new BBT/NBT trees are written on disjoint offsets, preserving old roots on disk if a crash occurs before header commit.
+- **Fallback Deduplication Collisions (`message_dedup_key`)**: Included normalized `sender_email` in fallback `sig:` keys when `PR_INTERNET_MESSAGE_ID` is absent.
+
 ## [0.6.0] - 2026-12-21
 
 ### Added

@@ -15,6 +15,7 @@ use rimio::{RimIO, RimRead};
 /// Computes the deduplication key from lightweight message metadata.
 pub(super) fn dedup_key_from_parts(
     internet_message_id: Option<&str>,
+    sender_email: Option<&str>,
     subject: &str,
     timestamp: Option<i64>,
     size: u32,
@@ -24,13 +25,23 @@ pub(super) fn dedup_key_from_parts(
     {
         return format!("mid:{}", mid.trim());
     }
-    format!("sig:{}:{}:{}", subject, timestamp.unwrap_or(0), size)
+    let sender = sender_email
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    format!(
+        "sig:{}:{}:{}:{}",
+        sender,
+        subject,
+        timestamp.unwrap_or(0),
+        size
+    )
 }
 
 /// Computes the deduplication key for a `MapiMessage`.
 pub fn message_dedup_key(msg: &MapiMessage) -> String {
     dedup_key_from_parts(
         msg.internet_message_id.as_deref(),
+        msg.sender_email.as_deref(),
         &msg.subject,
         msg.timestamp(),
         msg.estimated_size(),
@@ -49,6 +60,7 @@ pub(super) fn index_existing_keys<IO: RimIO + ?Sized>(
             if let Ok(s) = dst_reader.read_message_summary(mid) {
                 seen_keys.insert(dedup_key_from_parts(
                     s.internet_message_id.as_deref(),
+                    s.sender_email.as_deref(),
                     &s.subject,
                     s.timestamp,
                     s.size,
@@ -88,6 +100,7 @@ pub(super) fn try_read_filtered_message<R: RimRead + ?Sized>(
     let summary_key = if filter.deduplicate {
         let k = dedup_key_from_parts(
             summary.internet_message_id.as_deref(),
+            summary.sender_email.as_deref(),
             &summary.subject,
             summary.timestamp,
             summary.size,

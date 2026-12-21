@@ -339,18 +339,8 @@ pub fn extract_attachments<R: RimRead + ?Sized>(
             }
             let mut folder_dir = PathBuf::from(base);
             for seg in folder_path.split('/') {
-                let clean: String = seg
-                    .chars()
-                    .map(|c| {
-                        if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
-                            '_'
-                        } else {
-                            c
-                        }
-                    })
-                    .collect();
-                if !clean.is_empty() {
-                    folder_dir.push(clean);
+                if !seg.is_empty() {
+                    folder_dir.push(crate::io_ext::fs_io::sanitize_path_segment(seg));
                 }
             }
             fs::create_dir_all(&folder_dir)?;
@@ -364,19 +354,14 @@ pub fn extract_attachments<R: RimRead + ?Sized>(
                 if data.is_empty() {
                     continue;
                 }
-                let safe_name: String = att
-                    .filename
-                    .chars()
-                    .map(|c| {
-                        if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
-                            '_'
-                        } else {
-                            c
-                        }
-                    })
-                    .collect();
+                let safe_name = crate::io_ext::fs_io::sanitize_path_segment(&att.filename);
                 let fname = alloc::format!("{mid:08x}_{idx}_{safe_name}");
                 let dest = folder_dir.join(fname);
+                if !dest.starts_with(base) {
+                    return Err(crate::error::MailError::InvalidOperation(
+                        "extracted attachment path escapes output directory",
+                    ));
+                }
                 fs::write(&dest, &data)?;
                 stats.attachments_extracted += 1;
                 stats.bytes_written += data.len() as u64;
