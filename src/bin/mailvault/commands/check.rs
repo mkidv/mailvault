@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! `mailvault check`: verify structural & CRC-32 integrity of PST, OST, MBOX, or Maildir.
+//! `mailvault check`: verify structural & CRC-32 integrity of PST, OST, EML, MBOX, or Maildir.
 
 use std::fs::File;
 use std::io::BufReader;
@@ -26,6 +26,8 @@ pub fn run(file: &Path, fast: bool, quiet: bool) -> MailResult<bool> {
         "Maildir"
     } else if ext == "mbox" {
         "MBOX"
+    } else if ext == "eml" {
+        "EML"
     } else if ext == "ost" {
         "OST"
     } else {
@@ -41,21 +43,23 @@ pub fn run(file: &Path, fast: bool, quiet: bool) -> MailResult<bool> {
         );
     }
 
+    let opts = if fast {
+        CheckOptions::fast()
+    } else {
+        CheckOptions::full()
+    };
     let spinner = create_spinner("Verifying structure & checksums...", quiet);
     let rep = if file.is_dir() {
-        check_maildir(file)?
+        MaildirChecker::new(file).check(&opts)?
     } else if ext == "mbox" {
         let mut r = BufReader::new(File::open(file)?);
-        check_mbox(&mut r)?
+        MboxChecker::new(&mut r).check(&opts)?
+    } else if ext == "eml" {
+        let raw = std::fs::read(file)?;
+        EmlChecker::new(&raw).check(&opts)?
     } else {
         let mut io = fs_io::open_readonly(file)?;
-        let mut checker = PstChecker::new(&mut io);
-        let opts = if fast {
-            PstCheckerOptions::fast()
-        } else {
-            PstCheckerOptions::full()
-        };
-        checker.check(&opts)?
+        PstChecker::new(&mut io).check(&opts)?
     };
     spinner.finish_and_clear();
 

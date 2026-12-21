@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-//! `PstChecker`: Standalone `[MS-PST]` integrity verifier producing a [`CheckReport`].
+//! `PstChecker`: `[MS-PST]` integrity verifier for `.pst` v23 and `.ost` v36.
 
 use alloc::collections::BTreeMap;
-use alloc::vec::Vec;
 
-use crate::error::PstResult;
+use super::{CheckFinding, CheckOptions, CheckReport, MailChecker};
+use crate::error::MailResult;
 use crate::ltp::{PropertyContext, TableContext};
 use crate::mapi::props::*;
 use crate::ndb::NdbReader;
@@ -20,110 +20,7 @@ use crate::ndb::btree::{BbtEntry, NbtEntry, load_bbt, load_nbt};
 use crate::ndb::header::{PstFormat, PstHeader, VALID_AMAP2};
 use rimio::RimRead;
 
-/// Severity level of an integrity finding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CheckSeverity {
-    Info,
-    Warning,
-    Error,
-}
-
-/// Single diagnostic finding emitted by [`PstChecker`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CheckFinding {
-    pub severity: CheckSeverity,
-    pub code: &'static str,
-    pub message: &'static str,
-}
-
-impl CheckFinding {
-    pub const fn err(code: &'static str, message: &'static str) -> Self {
-        Self {
-            severity: CheckSeverity::Error,
-            code,
-            message,
-        }
-    }
-
-    pub const fn warn(code: &'static str, message: &'static str) -> Self {
-        Self {
-            severity: CheckSeverity::Warning,
-            code,
-            message,
-        }
-    }
-}
-
-/// Full integrity verification report returned by [`PstChecker::check`].
-#[derive(Debug, Clone, Default)]
-pub struct CheckReport {
-    pub findings: Vec<CheckFinding>,
-}
-
-impl CheckReport {
-    pub fn push(&mut self, finding: CheckFinding) {
-        self.findings.push(finding);
-    }
-
-    pub fn has_errors(&self) -> bool {
-        self.findings
-            .iter()
-            .any(|f| f.severity == CheckSeverity::Error)
-    }
-
-    pub fn error_count(&self) -> usize {
-        self.findings
-            .iter()
-            .filter(|f| f.severity == CheckSeverity::Error)
-            .count()
-    }
-
-    pub fn warning_count(&self) -> usize {
-        self.findings
-            .iter()
-            .filter(|f| f.severity == CheckSeverity::Warning)
-            .count()
-    }
-
-    pub fn is_clean(&self) -> bool {
-        self.findings.is_empty()
-    }
-}
-
-/// Configuration options for [`PstChecker`].
-#[derive(Debug, Clone)]
-pub struct PstCheckerOptions {
-    /// Verify CRC-32, `wSig`, and `XBLOCK` invariants of every data block in the BBT.
-    pub verify_blocks: bool,
-    /// Verify every folder PC/TC and every message PC/subnodes in the store.
-    pub verify_messages: bool,
-}
-
-impl Default for PstCheckerOptions {
-    fn default() -> Self {
-        Self {
-            verify_blocks: true,
-            verify_messages: true,
-        }
-    }
-}
-
-impl PstCheckerOptions {
-    /// Full verification (header, AMap/FMap/FPMap, BBT/NBT, every block CRC & XBLOCK, every message).
-    pub fn full() -> Self {
-        Self::default()
-    }
-
-    /// Fast structural verification (header, maps, BBT/NBT, cross-references; skips per-block & per-message scans).
-    pub fn fast() -> Self {
-        Self {
-            verify_blocks: false,
-            verify_messages: false,
-        }
-    }
-}
-
-/// Full `[MS-PST]` integrity verifier over any `RimRead` storage (`.pst` v23 & `.ost` v36).
+/// `[MS-PST]` integrity verifier over any `RimRead` storage (`.pst` v23 & `.ost` v36).
 pub struct PstChecker<'a, R: RimRead + ?Sized> {
     io: &'a mut R,
     header: Option<PstHeader>,
@@ -143,23 +40,6 @@ impl<'a, R: RimRead + ?Sized> PstChecker<'a, R> {
             bbt: None,
             nbt: None,
         }
-    }
-
-    /// Runs the full verification pipeline with `opt` and returns a [`CheckReport`].
-    pub fn check(&mut self, opt: &PstCheckerOptions) -> PstResult<CheckReport> {
-        let mut rep = CheckReport::default();
-        self.check_header(&mut rep);
-        self.check_maps(&mut rep);
-        self.check_btrees(&mut rep);
-        self.check_root(&mut rep);
-        self.check_cross_references(&mut rep);
-        self.check_content(opt, &mut rep);
-        Ok(rep)
-    }
-
-    /// Convenience helper running [`PstCheckerOptions::full`].
-    pub fn check_full(&mut self) -> PstResult<CheckReport> {
-        self.check(&PstCheckerOptions::full())
     }
 
     fn check_header(&mut self, rep: &mut CheckReport) {
@@ -405,12 +285,12 @@ impl<'a, R: RimRead + ?Sized> PstChecker<'a, R> {
         }
     }
 
-    fn check_content(&mut self, opt: &PstCheckerOptions, rep: &mut CheckReport) {
+    fn check_content(&mut self, opts: &CheckOptions, rep: &mut CheckReport) {
         let (Some(header), Some(format), Some(bbt)) = (&self.header, self.format, &self.bbt) else {
             return;
         };
 
-        if opt.verify_blocks {
+        if opts.verify_payloads {
             let max_payload = format.max_block_payload();
             for entry in bbt.values() {
                 let Ok(raw) = read_raw_block(
@@ -471,7 +351,7 @@ impl<'a, R: RimRead + ?Sized> PstChecker<'a, R> {
             }
         }
 
-        if opt.verify_messages
+        if opts.verify_messages
             && let Ok(mut reader) = crate::mapi::MapiStore::open(self.io)
         {
             let folders = match reader.walk_folders() {
@@ -512,5 +392,24 @@ impl<'a, R: RimRead + ?Sized> PstChecker<'a, R> {
                 }
             }
         }
+    }
+}
+
+impl<R: RimRead + ?Sized> MailChecker for PstChecker<'_, R> {
+    fn check(&mut self, opts: &CheckOptions) -> MailResult<CheckReport> {
+        self.header = None;
+        self.format = None;
+        self.amap = None;
+        self.bbt = None;
+        self.nbt = None;
+
+        let mut rep = CheckReport::default();
+        self.check_header(&mut rep);
+        self.check_maps(&mut rep);
+        self.check_btrees(&mut rep);
+        self.check_root(&mut rep);
+        self.check_cross_references(&mut rep);
+        self.check_content(opts, &mut rep);
+        Ok(rep)
     }
 }

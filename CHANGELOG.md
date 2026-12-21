@@ -5,6 +5,21 @@ All notable changes to **MailVault** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-21
+
+### Added
+- **Unified Integrity Checker Architecture (`src/checker/`)**:
+  - Common `MailChecker` trait (`check(&CheckOptions)`, `fast_check()`, `full_check()`) and shared `CheckOptions` (`fast()` / `full()`).
+  - `EmlChecker` (`no_std + alloc` RFC 5322 header & MIME integrity verifier).
+  - `MboxChecker` (`BufRead`-based `.mbox` verifier with fast framing-only and full RFC 5322 modes).
+  - `MaildirChecker` (recursive Maildir tree verifier supporting both single folders and nested Maildir hierarchies).
+- **CLI `mailvault check`**: Now supports `.eml` alongside `.pst`, `.ost`, `.mbox`, and `Maildir`, honoring `--fast` uniformly across all formats.
+
+### Changed
+- **Breaking API Changes**:
+  - Unified `PstChecker` under the `MailChecker` trait (`check(&CheckOptions)`, `fast_check()`, `full_check()`).
+  - Replaced `PstCheckerOptions`, `PstChecker::check_full`, `check_mbox`, and `check_maildir` with `CheckOptions`, `MailChecker`, `MboxChecker`, and `MaildirChecker`.
+
 ## [0.5.0] - 2026-12-21
 
 ### Added

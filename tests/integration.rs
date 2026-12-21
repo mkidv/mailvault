@@ -10,7 +10,7 @@ use outlook_pst::{
 
 fn assert_checker_clean<R: RimRead + ?Sized>(io: &mut R) {
     let mut checker = PstChecker::new(io);
-    let rep = checker.check_full().expect("checker failed");
+    let rep = checker.full_check().expect("checker failed");
     assert!(
         !rep.has_errors(),
         "PstChecker reported errors: {:?}",
@@ -241,11 +241,18 @@ fn test_mbox_and_maildir_roundtrip_and_password_unlock() {
     assert!(String::from_utf8_lossy(&unescaped[0]).contains("From body"));
 
     let mut cursor = BufReader::new(Cursor::new(&mbox_bytes));
-    let mbox_rep = check_mbox(&mut cursor).unwrap();
+    let mbox_rep = MboxChecker::new(&mut cursor).full_check().unwrap();
     assert!(
         mbox_rep.is_clean(),
-        "check_mbox failed: {:?}",
+        "MboxChecker failed: {:?}",
         mbox_rep.findings
+    );
+    let mut cursor = BufReader::new(Cursor::new(&mbox_bytes));
+    assert!(
+        MboxChecker::new(&mut cursor)
+            .fast_check()
+            .unwrap()
+            .is_clean()
     );
 
     let mut reimported = SparseRimIO::new(4 * 1024 * 1024);
@@ -269,11 +276,17 @@ fn test_mbox_and_maildir_roundtrip_and_password_unlock() {
     let md_dir = dir.path().join("maildir");
     let md_exp = pst_to_maildir(&mut src, &md_dir, &MailFilter::new()).unwrap();
     assert_eq!(md_exp.messages_copied, 2);
-    let md_rep = check_maildir(md_dir.join("Inbox")).unwrap();
+    let md_rep = MaildirChecker::new(&md_dir).full_check().unwrap();
     assert!(
         md_rep.is_clean(),
-        "check_maildir failed: {:?}",
+        "MaildirChecker failed: {:?}",
         md_rep.findings
+    );
+    assert!(
+        MaildirChecker::new(&md_dir)
+            .fast_check()
+            .unwrap()
+            .is_clean()
     );
 
     let mut from_md = SparseRimIO::new(4 * 1024 * 1024);
@@ -503,8 +516,11 @@ fn test_embedded_message_named_props_and_eml_rfc2231() {
     );
     assert!(got.extra_props.contains_key(&0x8001));
 
-    // RFC 2231 + Win-1252 EML parsing
+    // RFC 2231 + Win-1252 EML parsing & EmlChecker
     let raw_eml = b"From: Jean <jean@mki.dev>\r\nSubject: =?UTF-8?Q?Facture_=C3=A9t=C3=A9?=\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"B\"\r\n\r\n--B\r\nContent-Type: text/plain; charset=windows-1252\r\n\r\nPrix: 100\x80\r\n--B\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename*=UTF-8''devis_%C3%A9t%C3%A9.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--B--\r\n";
+    assert!(EmlChecker::new(raw_eml).fast_check().unwrap().is_clean());
+    assert!(EmlChecker::new(raw_eml).full_check().unwrap().is_clean());
+    assert!(EmlChecker::new(b"").fast_check().unwrap().has_errors());
     let parsed = parse_eml(raw_eml).unwrap();
     assert_eq!(parsed.subject, "Facture été");
     assert!(parsed.body_plain.unwrap().contains("100€"));
@@ -553,7 +569,7 @@ fn test_delete_compact_unique_record_key_and_checker_corruption() {
     // Corrupt header magic and verify PstChecker reports PST.HEADER
     io2.write_at(0, b"XXXX").unwrap();
     let mut checker = PstChecker::new(&mut io2);
-    let rep = checker.check_full().unwrap();
+    let rep = checker.full_check().unwrap();
     assert!(rep.has_errors());
     assert!(rep.findings.iter().any(|f| f.code == "PST.HEADER"));
 }

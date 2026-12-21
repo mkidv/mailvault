@@ -37,9 +37,9 @@ Designed from the ground up for **O(1)-RAM streaming**, multi-gigabyte archives 
 |---|:---:|:---:|:---:|:---:|:---:|:---:|---|
 | **Outlook `.pst` Unicode (v23+)** | ✅ | ✅ | ✅ | `PstChecker` | ✅ | ✅ | `AMap`/`PMap`/`FMap`/`FPMap` (> 4 GiB), `None`/`Permute`/`Cyclic`, unique `PR_RECORD_KEY`, `PR_PST_PASSWORD` unlock |
 | **Outlook `.ost` 2013–365 (v36)** | ✅ | — | — | `PstChecker` | ✅ | ✅ | `"SO"` magic, 4 KiB pages (24 B trailer), 64 KiB zlib blocks, 14-bit HIDs |
-| **RFC 5322 `.eml` / MIME** | ✅ | ✅ | — | Parser | ✅ | ✅ | Multipart, RFC 2047, RFC 2231 `filename*=`, Base64, QP, UTF-8 & Win-1252, `message/rfc822` |
-| **RFC 4155 `.mbox`** | ✅ | ✅ | ✅ | `check_mbox` | ✅ | Core helpers | Thunderbird, Apple Mail & Google Takeout compatible, `From ` / `>From ` MBOXRD escaping |
-| **`Maildir` (`cur`/`new`/`tmp`)** | ✅ | ✅ | ✅ | `check_maildir` | ✅ | `std` only | Preserves read/unread (`:2,S`) flags & nested folder hierarchy |
+| **RFC 5322 `.eml` / MIME** | ✅ | ✅ | — | `EmlChecker` | ✅ | ✅ | Multipart, RFC 2047, RFC 2231 `filename*=`, Base64, QP, UTF-8 & Win-1252, `message/rfc822` |
+| **RFC 4155 `.mbox`** | ✅ | ✅ | ✅ | `MboxChecker` | ✅ | Core helpers | Thunderbird, Apple Mail & Google Takeout compatible, `From ` / `>From ` MBOXRD escaping |
+| **`Maildir` (`cur`/`new`/`tmp`)** | ✅ | ✅ | ✅ | `MaildirChecker` | ✅ | `std` only | Preserves read/unread (`:2,S`) flags & nested folder hierarchy |
 | **Outlook `.pst` ANSI (v14/v15)** | 🚧 | — | — | 🚧 | — | — | Legacy Outlook 97–2002 (planned) |
 
 ---
@@ -88,7 +88,7 @@ mailvault
 ├── filter.rs   MailFilter + lightweight MessageSummary pre-filtering
 ├── archive/    O(1)-RAM ost_to_pst, merge_psts, split_pst, compact_pst, deduplicate_pst
 ├── jobs.rs     Fluent ArchiveJob, MergeJob, SplitJob, CompactJob & extract_attachments
-├── checker.rs  PstChecker -> unified CheckReport
+├── checker/    Unified MailChecker trait, CheckOptions & PstChecker / EmlChecker / MboxChecker / MaildirChecker
 ├── io_ext.rs   PstBlockRimRead (streaming RimRead) & fs_io helpers
 └── bin/mailvault/  CLI (args, commands/, ui/)
 ```
@@ -104,7 +104,7 @@ cargo install mailvault
 | Command | Description | Example |
 |---|---|---|
 | `inspect` | Inspect PST/OST format, password lock, folders & counts | `mailvault inspect "Archives 2024.pst"` |
-| `check` | Verify `.pst`, `.ost`, `.mbox`, or `Maildir` integrity | `mailvault check "Archives 2024.pst"` |
+| `check` | Verify `.pst`, `.ost`, `.eml`, `.mbox`, or `Maildir` integrity | `mailvault check "Archives 2024.pst"` |
 | `archive` | Archive PST/OST → PST with filters, dedup & recovery | `mailvault archive box.ost 2024.pst --year 2024 --dedup --skip-corrupted` |
 | `merge` | Merge N PST/OST files into one deduplicated PST | `mailvault merge a.pst b.pst -o merged.pst --dedup` |
 | `split` | Split PST/OST by size, year, folder, or message count | `mailvault split big.pst -o parts/ --by-size 2G --prefix archive` |
@@ -202,15 +202,15 @@ fn dry_run_append() -> MailResult<()> {
 
 | Feature | Default | Dependencies | Enables |
 |---|:---:|---|---|
-| `alloc` | via `std` | `rimio/alloc`, `time`, `miniz_oxide` | Full `no_std + alloc` PST/OST/EML/MBOX core, `PstChecker`, `ArchiveJob`/`MergeJob`/`SplitJob`/`CompactJob`, `OverlayRimIO` |
-| `std` | ✅ | `alloc`, `rimio/std` | `fs_io` file helpers, `SplitJob::run_to_dir`, `pst_to_mbox`/`mbox_to_pst`/`check_mbox`, `Maildir`, `extract_attachments` |
+| `alloc` | via `std` | `rimio/alloc`, `time`, `miniz_oxide` | Full `no_std + alloc` PST/OST/EML/MBOX core, `MailChecker` (`PstChecker`, `EmlChecker`), `ArchiveJob`/`MergeJob`/`SplitJob`/`CompactJob`, `OverlayRimIO` |
+| `std` | ✅ | `alloc`, `rimio/std` | `fs_io` file helpers, `SplitJob::run_to_dir`, `pst_to_mbox`/`mbox_to_pst`/`MboxChecker`, `Maildir`/`MaildirChecker`, `extract_attachments` |
 | `cli` | ✅ | `std`, `clap`, `colored`, `indicatif` | Builds the `mailvault` CLI binary |
 
 Library-only `no_std + alloc` usage (no `clap`, no `std`):
 
 ```toml
 [dependencies]
-mailvault = { version = "0.5", default-features = false, features = ["alloc"] }
+mailvault = { version = "0.6", default-features = false, features = ["alloc"] }
 ```
 
 ---
