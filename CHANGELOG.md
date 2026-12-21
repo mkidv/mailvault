@@ -1,29 +1,57 @@
 # Changelog
 
-All notable changes to `mailvault` will be documented in this file.
+All notable changes to **MailVault** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-21
+
+### Added
+- **Modular CLI (`mailvault`)**: 9 subcommands (`inspect`, `check`, `archive`, `merge`, `split`, `compact`, `convert`, `extract`, `unlock`) split into `args.rs`, `commands/`, and `ui/`.
+- **Rich Terminal UX**: Colored format/status badges (`colored`), aligned folder and summary tables, live progress bars & spinners (`indicatif`), `-q/--quiet`, `--fast` checks, and zero-write `--dry-run` simulation via `OverlayRimIO`.
+- **CI & Release Pipelines**: GitHub Actions `ci.yml` (`fmt`, `clippy -D warnings`, `no_std + alloc`, `std`, `rustdoc -D warnings`, cross-OS test matrix) and `release.yml` (prebuilt Linux/Windows/macOS binaries on `v*` tags).
+
+### Changed
+- **O(1)-Amortized `AMapManager`**: Cached per-page `free_units` counters and removed `% len` wrap-around rescans, eliminating the O(N²) allocation bottleneck on multi-gigabyte PST writes.
+- **Modular Library Layout**: Split `archive` (`mod`, `stats`, `dedup`, `stream`, `split`) and `mapi::writer` (`mod`, `columns`, `folders`, `messages`) into focused single-responsibility modules.
+
+## [0.4.0] - 2026-12-21
+
+### Added
+- **Multi-Format Mail Support**:
+  - Streaming RFC 4155 `.mbox` reader, writer, and checker (`pst_to_mbox`, `mbox_to_pst`, `check_mbox`, MBOXRD `From ` escaping).
+  - `Maildir` (`cur/`/`new/`/`tmp/`) exporter, importer, and checker (`pst_to_maildir`, `maildir_to_pst`, `check_maildir`) preserving read/unread flags and nested folders.
+- **Fluent Job Builders (`jobs.rs`)**: `ArchiveJob`, `MergeJob`, `SplitJob`, `CompactJob`, and `extract_attachments` with progress callbacks (`ArchiveProgress`).
+- **Password Lock Management**: `has_password` detection and `clear_password` (`PR_PST_PASSWORD` CRC unlock) on Unicode v23 `.pst` stores.
+
+## [0.3.0] - 2026-12-21
+
+### Added
+- **O(1)-RAM Streaming Engine**:
+  - `merge_psts`, `split_pst` (`BySize`, `ByYear`, `ByFolder`, `ByMessageCount`), `compact_pst`, and `deduplicate_pst`.
+  - Zero-copy `PstBlockRimRead` (`RimRead` adapter over NDB block trees) and `NdbStore::write_data_tree_from_reader`.
+- **Rich `MailFilter` & Fast Pre-Filtering**:
+  - Filter by year/date range, folder include/exclude, sender, recipient, subject, attachment presence, unread status, and size bounds.
+  - Lightweight PC-only `MessageSummary` pre-filtering skips filtered-out and duplicate messages before reading attachment blocks, plus cross-run deduplication in append mode.
+- **Resilient Recovery**: `skip_corrupted` mode with `ArchiveStats::messages_failed` reporting for rescuing damaged archives.
+
+## [0.2.0] - 2026-12-21
+
+### Added
+- **Outlook `.ost` 2013–365 v36 (Read-Only)**: `"SO"` client magic, 4 KiB pages (24-byte trailers), 512-byte aligned 64 KiB blocks with transparent zlib decompression (`miniz_oxide`), and 14-bit HID addressing.
+- **Archives Beyond 4 GiB**: `FMap` and `FPMap` allocation map generation and validation (verified on sparse multi-GiB layouts).
+- **MAPI & PIM Fidelity**:
+  - `[MS-OXRTFCP]` LZFu `PR_RTF_COMPRESSED` decompression and `\fromhtml1` HTML extraction.
+  - Embedded messages (`ATTACH_EMBEDDED_MSG`), Named Properties (`0x0061`, `PT_MV_*`), and typed `MapiContact`, `MapiAppointment`, and `MapiTask` builders.
+
+### Fixed
+- **Outlook Classic & `SCANPST.EXE` Compliance**: Enforced strict 8,176-byte `XBLOCK` leaf stride padding, unique per-store `PR_RECORD_KEY` generation, and block GC on delete/update.
+
 ## [0.1.0] - 2026-12-21
 
 ### Added
-- **Outlook `.pst` Unicode v23 engine (read + write + incremental append)**:
-  - Full NDB layer (`PstHeader`, `AMap`/`PMap`/`FMap`/`FPMap` beyond 4 GiB, CoW `BBT`/`NBT`, `XBLOCK`/`XXBLOCK`/`SLBLOCK`/`SIBLOCK`, block GC, unique `PR_RECORD_KEY`).
-  - Full LTP layer (`HeapOnNode`, `BTH`, `PropertyContext`, `TableContext` with `PT_MV_*` multi-valued properties and strict `XBLOCK` leaf padding).
-  - Full MAPI layer (`MapiStore`, `MapiStoreMut`, LZFu `PR_RTF_COMPRESSED` decompression + `\fromhtml1` HTML extraction, embedded messages, Named Properties `0x0061`, `MapiContact`, `MapiAppointment`, `MapiTask`, `has_password`/`clear_password`).
-- **Outlook `.ost` 2013–365 v36 engine (read-only)**:
-  - `"SO"` client magic, 4 KiB pages (24-byte trailers), 512-byte aligned 64 KiB blocks with transparent zlib decompression (`miniz_oxide`), and 14-bit HID addressing.
-- **Multi-format mail support**:
-  - RFC 5322 `.eml` / MIME parser & serializer (multipart, RFC 2047, RFC 2231 `filename*=`, Base64, Quoted-Printable, UTF-8 & Windows-1252, `message/rfc822`).
-  - Streaming RFC 4155 `.mbox` reader & writer (`pst_to_mbox`, `mbox_to_pst`, `format_mbox_entry`, `split_mbox_bytes`).
-  - `Maildir` (`cur/`/`new/`/`tmp/`) exporter & importer (`pst_to_maildir`, `maildir_to_pst`).
-- **O(1)-RAM streaming operations & fluent builders**:
-  - `ArchiveJob`, `MergeJob`, `SplitJob` (`BySize`, `ByYear`, `ByFolder`, `ByMessageCount`), `CompactJob`, `deduplicate_pst`, `extract_attachments`.
-  - `PstBlockRimRead` (`RimRead` adapter over NDB block trees) and `NdbStore::write_data_tree_from_reader`.
-  - `MailFilter` with fast PC-only pre-filtering (`MessageSummary`), cross-run deduplication, and resilient `skip_corrupted` mode (`ArchiveStats::messages_failed`).
-- **Integrity checkers**:
-  - `PstChecker` (header, maps, BBT/NBT, block CRCs/signatures, `XBLOCK` strides, message trees), `check_mbox`, and `check_maildir` returning a unified `CheckReport`.
-- **CLI binary (`mailvault`)**:
-  - `inspect`, `check`, `archive`, `merge`, `split`, `compact`, `convert`, `extract`, and `unlock`.
-- **`no_std + alloc` core** powered by `rimio` (compatible with `OverlayRimIO` dry-run and `SparseRimIO`).
+- **Initial `no_std + alloc` Core** powered by `rimio` (compatible with `OverlayRimIO` and `SparseRimIO`).
+- **Outlook `.pst` Unicode v23 Engine**: Full NDB (`PstHeader`, `AMap`/`PMap`, CoW `BBT`/`NBT`, `XBLOCK`/`XXBLOCK`, `SLBLOCK`/`SIBLOCK`), LTP (`HeapOnNode`, `BTH`, `PropertyContext`, `TableContext`), and MAPI (`MapiStore`, `MapiStoreMut`, batch deferred ingestion) layers.
+- **RFC 5322 `.eml` / MIME Engine**: Multipart parser & serializer (RFC 2047, RFC 2231 `filename*=`, Base64, Quoted-Printable, UTF-8 & Windows-1252).
+- **Integrity Verification**: `PstChecker` returning a unified `CheckReport`.

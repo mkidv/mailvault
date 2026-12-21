@@ -81,16 +81,16 @@ Measured on real-world archives and Criterion benchmarks (release build, single 
 mailvault
 ├── ndb/        Layer 1 ([MS-PST] NDB): Header (v23/v36), AMap/PMap/FMap/FPMap, Blocks/XBLOCK/XXBLOCK, BBT/NBT, NdbStore
 ├── ltp/        Layer 2 ([MS-PST] LTP): HeapOnNode (v23 + v36 14-bit HID), BTH, PropertyContext, TableContext
-├── mapi/       Layer 3 (MAPI & PIM):   MapiStore, MapiStoreMut, LZFu RTF, Contacts / Appointments / Tasks
+├── mapi/       Layer 3 (MAPI & PIM):   MapiStore, MapiStoreMut (writer/{columns,folders,messages}), LZFu RTF, PIM items
 ├── eml/        RFC 5322 / MIME parser & serializer
 ├── mbox.rs     RFC 4155 streaming .mbox reader, writer & checker
 ├── maildir.rs  Maildir (cur/new/tmp) reader, writer & checker
 ├── filter.rs   MailFilter + lightweight MessageSummary pre-filtering
-├── archive.rs  O(1)-RAM ost_to_pst, merge_psts, split_pst, compact_pst, deduplicate_pst
+├── archive/    O(1)-RAM ost_to_pst, merge_psts, split_pst, compact_pst, deduplicate_pst
 ├── jobs.rs     Fluent ArchiveJob, MergeJob, SplitJob, CompactJob & extract_attachments
 ├── checker.rs  PstChecker -> unified CheckReport
 ├── io_ext.rs   PstBlockRimRead (streaming RimRead) & fs_io helpers
-└── bin/        mailvault CLI (clap)
+└── bin/mailvault/  CLI (args, commands/, ui/)
 ```
 
 ---
@@ -98,7 +98,7 @@ mailvault
 ## 🛠️ Installation & CLI Usage (`mailvault`)
 
 ```bash
-cargo install --path .
+cargo install mailvault
 ```
 
 | Command | Description | Example |
@@ -115,6 +115,8 @@ cargo install --path .
 
 Common filter flags supported across `archive`, `merge`, `split`, `compact`, `convert`, and `extract`:
 `--year`, `--folder`, `--exclude`, `--sender`, `--subject`, `--has-attachments`, `--unread-only`, `--dedup`, `--skip-corrupted`.
+
+Global & execution flags: `--dry-run` (in-memory simulation on `archive`/`merge`/`compact` via `OverlayRimIO`), `--fast` (header/map/index verification on `check`), and `-q`/`--quiet` (suppress progress bars & spinners).
 
 ---
 
@@ -202,13 +204,13 @@ fn dry_run_append() -> MailResult<()> {
 |---|:---:|---|---|
 | `alloc` | via `std` | `rimio/alloc`, `time`, `miniz_oxide` | Full `no_std + alloc` PST/OST/EML/MBOX core, `PstChecker`, `ArchiveJob`/`MergeJob`/`SplitJob`/`CompactJob`, `OverlayRimIO` |
 | `std` | ✅ | `alloc`, `rimio/std` | `fs_io` file helpers, `SplitJob::run_to_dir`, `pst_to_mbox`/`mbox_to_pst`/`check_mbox`, `Maildir`, `extract_attachments` |
-| `cli` | ✅ | `std`, `clap` | Builds the `mailvault` CLI binary |
+| `cli` | ✅ | `std`, `clap`, `colored`, `indicatif` | Builds the `mailvault` CLI binary |
 
 Library-only `no_std + alloc` usage (no `clap`, no `std`):
 
 ```toml
 [dependencies]
-mailvault = { version = "0.1", default-features = false, features = ["alloc"] }
+mailvault = { version = "0.5", default-features = false, features = ["alloc"] }
 ```
 
 ---
