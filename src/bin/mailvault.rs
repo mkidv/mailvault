@@ -6,17 +6,25 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand};
+use colored::Colorize;
+use indicatif::{ProgressBar, ProgressStyle};
 use mailvault::prelude::*;
 
 #[derive(Parser)]
 #[command(
     name = "mailvault",
     version,
-    about = "Pure-Rust Outlook PST/OST, EML, MBOX, and Maildir archive toolkit"
+    about = "Pure-Rust Outlook PST/OST, EML, MBOX, and Maildir archive toolkit",
+    long_about = "MailVault reads, creates, archives, merges, splits, compacts, converts, and verifies\nMicrosoft Outlook .pst/.ost, .eml, .mbox, and Maildir archives — with zero Outlook dependency."
 )]
 struct Cli {
+    /// Suppress progress output and non-essential logs
+    #[arg(short = 'q', long, global = true)]
+    quiet: bool,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -84,10 +92,10 @@ impl FilterArgs {
 enum Command {
     /// Inspect a PST or OST archive (format, folders, message counts)
     Inspect { file: PathBuf },
-    /// Verify structural & CRC-32 integrity of a PST or OST archive
+    /// Verify structural & CRC-32 integrity of a PST, OST, MBOX, or Maildir
     Check {
         file: PathBuf,
-        /// Skip full per-block CRC and per-message verification
+        /// Skip full per-block CRC and per-message verification (PST/OST)
         #[arg(long)]
         fast: bool,
     },
@@ -95,8 +103,12 @@ enum Command {
     Archive {
         src: PathBuf,
         dst: PathBuf,
+        /// Append into an existing PST (with cross-run deduplication when --dedup is set)
         #[arg(long)]
         append: bool,
+        /// Simulate in memory without writing to disk (OverlayRimIO / SparseRimIO)
+        #[arg(long)]
+        dry_run: bool,
         #[arg(long, default_value = "MailVault Archive")]
         name: String,
         #[command(flatten)]
@@ -110,6 +122,9 @@ enum Command {
         output: PathBuf,
         #[arg(long)]
         append: bool,
+        /// Simulate in memory without writing to disk
+        #[arg(long)]
+        dry_run: bool,
         #[arg(long, default_value = "Merged Archive")]
         name: String,
         #[command(flatten)]
@@ -142,6 +157,9 @@ enum Command {
         src: PathBuf,
         #[arg(short = 'o', long)]
         output: PathBuf,
+        /// Simulate in memory without writing to disk
+        #[arg(long)]
+        dry_run: bool,
         #[command(flatten)]
         filter: FilterArgs,
     },
@@ -165,7 +183,81 @@ enum Command {
         filter: FilterArgs,
     },
     /// Clear PR_PST_PASSWORD lock on a Unicode v23 PST
-    Unlock { file: PathBuf },
+    Unlock {
+        file: PathBuf,
+        /// Simulate in memory without modifying the file
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.2} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_duration(d: Duration) -> String {
+    let secs = d.as_secs_f64();
+    if secs < 1.0 {
+        format!("{:.0} ms", secs * 1000.0)
+    } else if secs < 60.0 {
+        format!("{secs:.2} s")
+    } else {
+        let mins = (secs / 60.0).floor() as u64;
+        format!("{mins}m {:.1}s", secs - (mins as f64) * 60.0)
+    }
+}
+
+fn make_progress_bar(quiet: bool) -> ProgressBar {
+    if quiet {
+        return ProgressBar::hidden();
+    }
+    let pb = ProgressBar::new(0);
+    pb.set_style(
+        ProgressStyle::with_template(
+            "{spinner:.cyan} [{elapsed_precise}] [{bar:28.cyan/blue}] {pos}/{len} {msg}",
+        )
+        .unwrap()
+        .progress_chars("=>-"),
+    );
+    pb
+}
+
+fn print_archive_summary(label: &str, stats: &ArchiveStats, elapsed: Duration, dry_run: bool) {
+    let tag = if dry_run {
+        format!(
+            "{} {}",
+            "✓".green().bold(),
+            format!("{label} (dry-run)").yellow().bold()
+        )
+    } else {
+        format!("{} {}", "✓".green().bold(), label.green().bold())
+    };
+    println!(
+        "{tag} in {} — {} folders, {} copied, {} attachments, {} filtered, {} duplicates, {} failed",
+        format_duration(elapsed).cyan(),
+        stats.folders_processed.to_string().bold(),
+        stats.messages_copied.to_string().green().bold(),
+        stats.attachments_copied,
+        stats.messages_skipped_filter,
+        stats.messages_skipped_duplicate,
+        if stats.messages_failed > 0 {
+            stats.messages_failed.to_string().yellow().bold()
+        } else {
+            stats.messages_failed.to_string().normal()
+        },
+    );
 }
 
 fn parse_human_size(s: &str) -> Result<u64, String> {
@@ -187,18 +279,36 @@ fn parse_human_size(s: &str) -> Result<u64, String> {
 }
 
 fn run(cli: Cli) -> MailResult<bool> {
+    let quiet = cli.quiet;
+    let started = Instant::now();
+
     match cli.command {
         Command::Inspect { file } => {
+            let file_size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
             let mut io = fs_io::open_readonly(&file)?;
             let mut store = MapiStore::open(&mut io)?;
             let pwd = store.has_password().unwrap_or(false);
+
             println!(
-                "Store: {:?} | format={:?} (wVer={}) | crypt={:?} | password={} | BBT={} | NBT={}",
+                "{} {} ({})",
+                "MailVault".cyan().bold(),
+                file.display().to_string().bold(),
+                format_bytes(file_size).dimmed()
+            );
+            println!(
+                "  Store: {:?} | Format: {:?} (wVer={}) | Crypt: {:?} | Password: {}",
                 store.display_name,
                 store.ndb.format,
                 store.ndb.header.w_ver,
                 store.ndb.header.b_crypt_method,
-                pwd,
+                if pwd {
+                    "locked".yellow()
+                } else {
+                    "none".green()
+                },
+            );
+            println!(
+                "  Index: {} BBT blocks, {} NBT nodes",
                 store.ndb.bbt.len(),
                 store.ndb.nbt.len(),
             );
@@ -211,10 +321,16 @@ fn run(cli: Cli) -> MailResult<bool> {
                     .unwrap_or(0);
                 total_msgs += count;
                 if count > 0 {
-                    println!("  {path:<50} {count} msgs");
+                    println!("  {:<52} {:>6} msgs", path, count.to_string().cyan());
                 }
             }
-            println!("Total: {} folders, {} messages", folders.len(), total_msgs);
+            println!(
+                "{} {} folders, {} messages ({})",
+                "Summary:".bold(),
+                folders.len(),
+                total_msgs.to_string().green().bold(),
+                format_duration(started.elapsed()).dimmed()
+            );
             Ok(true)
         }
 
@@ -239,13 +355,39 @@ fn run(cli: Cli) -> MailResult<bool> {
                 };
                 checker.check(&opts)?
             };
-            println!(
-                "Check complete: {} errors, {} warnings",
-                rep.error_count(),
-                rep.warning_count()
-            );
+
+            if rep.has_errors() {
+                println!(
+                    "{} {} — {} errors, {} warnings ({})",
+                    "✗ FAILED".red().bold(),
+                    file.display(),
+                    rep.error_count().to_string().red().bold(),
+                    rep.warning_count(),
+                    format_duration(started.elapsed()).dimmed()
+                );
+            } else if rep.warning_count() > 0 {
+                println!(
+                    "{} {} — 0 errors, {} warnings ({})",
+                    "⚠ PASSED".yellow().bold(),
+                    file.display(),
+                    rep.warning_count().to_string().yellow().bold(),
+                    format_duration(started.elapsed()).dimmed()
+                );
+            } else {
+                println!(
+                    "{} {} — 0 errors, 0 warnings ({})",
+                    "✓ CLEAN".green().bold(),
+                    file.display(),
+                    format_duration(started.elapsed()).dimmed()
+                );
+            }
             for f in &rep.findings {
-                println!("  [{:?}] {} — {}", f.severity, f.code, f.message);
+                let badge = match f.severity {
+                    CheckSeverity::Error => "ERR ".red().bold(),
+                    CheckSeverity::Warning => "WARN".yellow().bold(),
+                    CheckSeverity::Info => "INFO".cyan(),
+                };
+                println!("  [{badge}] {} — {}", f.code.bold(), f.message);
             }
             Ok(!rep.has_errors())
         }
@@ -254,30 +396,53 @@ fn run(cli: Cli) -> MailResult<bool> {
             src,
             dst,
             append,
+            dry_run,
             name,
             filter,
         } => {
             let mut src_io = fs_io::open_readonly(&src)?;
-            let mut dst_io = if append && dst.exists() {
-                fs_io::open_rw(&dst)?
-            } else {
-                fs_io::create_rw(&dst)?
+            let pb = make_progress_bar(quiet);
+            let on_prog = |p: &ArchiveProgress<'_>| {
+                pb.set_length(p.total_folders as u64);
+                pb.set_position(p.folders_done as u64);
+                pb.set_message(format!(
+                    "{} ({} copied)",
+                    p.current_folder, p.messages_copied
+                ));
             };
-            let stats = ArchiveJob::new(&mut src_io, &mut dst_io)
-                .filter(filter.to_filter())
-                .append(append)
-                .display_name(name)
-                .run_with_progress(|p| {
-                    eprintln!(
-                        "  [{}/{}] {} -> copied={} skipped={}",
-                        p.folders_done,
-                        p.total_folders,
-                        p.current_folder,
-                        p.messages_copied,
-                        p.messages_skipped
-                    );
-                })?;
-            println!("{stats:?}");
+
+            let stats = if dry_run {
+                if append && dst.exists() {
+                    let mut base = fs_io::open_readonly(&dst)?;
+                    let sz = base.total_size()?;
+                    let mut ov = OverlayRimIO::new(&mut base, sz.max(64 * 1024 * 1024));
+                    ArchiveJob::new(&mut src_io, &mut ov)
+                        .filter(filter.to_filter())
+                        .append(true)
+                        .display_name(name)
+                        .run_with_progress(on_prog)?
+                } else {
+                    let mut mem = SparseRimIO::new(512 * 1024 * 1024);
+                    ArchiveJob::new(&mut src_io, &mut mem)
+                        .filter(filter.to_filter())
+                        .append(false)
+                        .display_name(name)
+                        .run_with_progress(on_prog)?
+                }
+            } else {
+                let mut dst_io = if append && dst.exists() {
+                    fs_io::open_rw(&dst)?
+                } else {
+                    fs_io::create_rw(&dst)?
+                };
+                ArchiveJob::new(&mut src_io, &mut dst_io)
+                    .filter(filter.to_filter())
+                    .append(append)
+                    .display_name(name)
+                    .run_with_progress(on_prog)?
+            };
+            pb.finish_and_clear();
+            print_archive_summary("Archived", &stats, started.elapsed(), dry_run);
             Ok(true)
         }
 
@@ -285,6 +450,7 @@ fn run(cli: Cli) -> MailResult<bool> {
             sources,
             output,
             append,
+            dry_run,
             name,
             filter,
         } => {
@@ -292,20 +458,43 @@ fn run(cli: Cli) -> MailResult<bool> {
                 .iter()
                 .map(fs_io::open_readonly)
                 .collect::<MailResult<_>>()?;
-            let mut dst_io = if append && output.exists() {
-                fs_io::open_rw(&output)?
-            } else {
-                fs_io::create_rw(&output)?
+            let pb = make_progress_bar(quiet);
+            let on_prog = |p: &ArchiveProgress<'_>| {
+                pb.set_length(p.total_folders as u64);
+                pb.set_position(p.folders_done as u64);
+                pb.set_message(format!(
+                    "{} ({} copied)",
+                    p.current_folder, p.messages_copied
+                ));
             };
-            let mut job = MergeJob::new(&mut dst_io)
-                .filter(filter.to_filter())
-                .append(append)
-                .display_name(name);
-            for s in &mut src_ios {
-                job = job.add_source(s);
-            }
-            let stats = job.run()?;
-            println!("{stats:?}");
+
+            let stats = if dry_run {
+                let mut mem = SparseRimIO::new(1024 * 1024 * 1024);
+                let mut job = MergeJob::new(&mut mem)
+                    .filter(filter.to_filter())
+                    .append(false)
+                    .display_name(name);
+                for s in &mut src_ios {
+                    job = job.add_source(s);
+                }
+                job.run_with_progress(on_prog)?
+            } else {
+                let mut dst_io = if append && output.exists() {
+                    fs_io::open_rw(&output)?
+                } else {
+                    fs_io::create_rw(&output)?
+                };
+                let mut job = MergeJob::new(&mut dst_io)
+                    .filter(filter.to_filter())
+                    .append(append)
+                    .display_name(name);
+                for s in &mut src_ios {
+                    job = job.add_source(s);
+                }
+                job.run_with_progress(on_prog)?
+            };
+            pb.finish_and_clear();
+            print_archive_summary("Merged", &stats, started.elapsed(), dry_run);
             Ok(true)
         }
 
@@ -337,17 +526,19 @@ fn run(cli: Cli) -> MailResult<bool> {
                 .filter(filter.to_filter())
                 .run_to_dir(&out_dir, &prefix)?;
             println!(
-                "Split into {} parts ({} messages total):",
-                stats.parts_created(),
-                stats.total.messages_copied
+                "{} Split into {} parts ({} messages, {})",
+                "✓".green().bold(),
+                stats.parts_created().to_string().cyan().bold(),
+                stats.total.messages_copied.to_string().green().bold(),
+                format_duration(started.elapsed()).dimmed()
             );
             for p in &stats.parts {
                 println!(
-                    "  {}_{}.pst -> {} msgs ({:.2} MiB)",
+                    "  {}_{}.pst  {:>6} msgs  ({})",
                     prefix,
                     p.label,
                     p.stats.messages_copied,
-                    p.size_bytes as f64 / (1024.0 * 1024.0)
+                    format_bytes(p.size_bytes).dimmed()
                 );
             }
             Ok(true)
@@ -356,14 +547,33 @@ fn run(cli: Cli) -> MailResult<bool> {
         Command::Compact {
             src,
             output,
+            dry_run,
             filter,
         } => {
             let mut src_io = fs_io::open_readonly(&src)?;
-            let mut dst_io = fs_io::create_rw(&output)?;
-            let stats = CompactJob::new(&mut src_io, &mut dst_io)
-                .filter(filter.to_filter())
-                .run()?;
-            println!("{stats:?}");
+            let pb = make_progress_bar(quiet);
+            let on_prog = |p: &ArchiveProgress<'_>| {
+                pb.set_length(p.total_folders as u64);
+                pb.set_position(p.folders_done as u64);
+                pb.set_message(format!(
+                    "{} ({} copied)",
+                    p.current_folder, p.messages_copied
+                ));
+            };
+
+            let stats = if dry_run {
+                let mut mem = SparseRimIO::new(1024 * 1024 * 1024);
+                CompactJob::new(&mut src_io, &mut mem)
+                    .filter(filter.to_filter())
+                    .run_with_progress(on_prog)?
+            } else {
+                let mut dst_io = fs_io::create_rw(&output)?;
+                CompactJob::new(&mut src_io, &mut dst_io)
+                    .filter(filter.to_filter())
+                    .run_with_progress(on_prog)?
+            };
+            pb.finish_and_clear();
+            print_archive_summary("Compacted", &stats, started.elapsed(), dry_run);
             Ok(true)
         }
 
@@ -418,7 +628,7 @@ fn run(cli: Cli) -> MailResult<bool> {
                     "unsupported conversion pair (supported: pst/ost -> mbox|maildir, mbox|maildir -> pst)",
                 ));
             };
-            println!("{stats:?}");
+            print_archive_summary("Converted", &stats, started.elapsed(), false);
             Ok(true)
         }
 
@@ -429,16 +639,41 @@ fn run(cli: Cli) -> MailResult<bool> {
         } => {
             let mut src_io = fs_io::open_readonly(&src)?;
             let stats = extract_attachments(&mut src_io, &out_dir, &filter.to_filter())?;
-            println!("{stats:?}");
+            println!(
+                "{} Extracted {} attachments ({}) from {} messages in {}",
+                "✓".green().bold(),
+                stats.attachments_extracted.to_string().green().bold(),
+                format_bytes(stats.bytes_written).cyan(),
+                stats.messages_scanned,
+                format_duration(started.elapsed()).dimmed()
+            );
             Ok(true)
         }
 
-        Command::Unlock { file } => {
-            let mut io = fs_io::open_rw(&file)?;
-            let mut store = MapiStoreMut::open_append(&mut io)?;
-            store.clear_password()?;
-            store.flush()?;
-            println!("Cleared PR_PST_PASSWORD on {}", file.display());
+        Command::Unlock { file, dry_run } => {
+            if dry_run {
+                let mut base = fs_io::open_readonly(&file)?;
+                let sz = base.total_size()?;
+                let mut ov = OverlayRimIO::new(&mut base, sz);
+                let mut store = MapiStoreMut::open_append(&mut ov)?;
+                store.clear_password()?;
+                store.flush()?;
+                println!(
+                    "{} Simulated clearing PR_PST_PASSWORD on {} (dry-run)",
+                    "✓".yellow().bold(),
+                    file.display()
+                );
+            } else {
+                let mut io = fs_io::open_rw(&file)?;
+                let mut store = MapiStoreMut::open_append(&mut io)?;
+                store.clear_password()?;
+                store.flush()?;
+                println!(
+                    "{} Cleared PR_PST_PASSWORD on {}",
+                    "✓".green().bold(),
+                    file.display()
+                );
+            }
             Ok(true)
         }
     }
@@ -450,7 +685,7 @@ fn main() -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(2),
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("{} {e}", "error:".red().bold());
             ExitCode::FAILURE
         }
     }

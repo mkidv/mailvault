@@ -129,6 +129,8 @@ pub struct AMapPage {
     pub ib: u64,
     /// 496-byte allocation bitmap (`1` = allocated, `0` = free).
     pub bitmap: [u8; AMAP_BITMAP_BYTES],
+    /// Cached count of free 64-byte slots in `bitmap` (`0..=3968`).
+    free_units: u16,
     /// Whether this page has been modified and needs flushing.
     pub dirty: bool,
 }
@@ -139,19 +141,24 @@ impl AMapPage {
     pub fn new_for_index(k: usize) -> Self {
         let ib = FIRST_AMAP_OFFSET + (k as u64) * AMAP_COVERAGE_BYTES;
         let mut bitmap = [0u8; AMAP_BITMAP_BYTES];
+        let mut used = 8u16;
         bitmap[0] = 0xFF; // AMap page itself (+0)
         if amap_has_pmap(k) {
             bitmap[1] = 0xFF; // PMap page (+512)
+            used += 8;
         }
         if amap_has_fmap(k) {
             bitmap[2] = 0xFF; // FMap page (+1024)
+            used += 8;
         }
         if amap_has_fpmap(k) {
             bitmap[3] = 0xFF; // FPMap page (+1536)
+            used += 8;
         }
         Self {
             ib,
             bitmap,
+            free_units: (AMAP_BITS_PER_PAGE as u16) - used,
             dirty: true,
         }
     }
@@ -159,9 +166,11 @@ impl AMapPage {
     /// Reads an AMap page from `io` at `ib`.
     pub fn read_from<R: RimRead + ?Sized>(io: &mut R, ib: u64) -> PstResult<Self> {
         let bitmap = verify_map_page(io, ib, PTYPE_AMAP)?;
+        let free_units: u16 = bitmap.iter().map(|b| b.count_zeros() as u16).sum();
         Ok(Self {
             ib,
             bitmap,
+            free_units,
             dirty: false,
         })
     }
@@ -171,13 +180,10 @@ impl AMapPage {
         serialize_map_page(PTYPE_AMAP, self.ib, &self.bitmap)
     }
 
-    /// Counts the number of free bytes in this AMap page.
+    /// Returns the number of free bytes in this AMap page (O(1) cached).
+    #[inline]
     pub fn free_bytes(&self) -> u64 {
-        let mut free_bits = 0u64;
-        for &b in &self.bitmap {
-            free_bits += b.count_zeros() as u64;
-        }
-        free_bits * AMAP_UNIT
+        (self.free_units as u64) * AMAP_UNIT
     }
 
     /// Computes the longest contiguous run of free 64-byte slots in this AMap, capped at `255`
@@ -223,22 +229,26 @@ impl AMapPage {
         (self.bitmap[byte] & (1 << bit)) != 0
     }
 
-    /// Sets or clears bit `bit_idx` (`0..3968`).
+    /// Sets or clears bit `bit_idx` (`0..3968`), maintaining `free_units` in O(1).
     #[inline]
     fn set_bit(&mut self, bit_idx: usize, allocated: bool) {
         let byte = bit_idx / 8;
-        let bit = 7 - (bit_idx % 8); // MSB-first!
-        if allocated {
-            self.bitmap[byte] |= 1 << bit;
-        } else {
-            self.bitmap[byte] &= !(1 << bit);
+        let mask = 1u8 << (7 - (bit_idx % 8)); // MSB-first!
+        let was_allocated = (self.bitmap[byte] & mask) != 0;
+        if allocated && !was_allocated {
+            self.bitmap[byte] |= mask;
+            self.free_units = self.free_units.saturating_sub(1);
+            self.dirty = true;
+        } else if !allocated && was_allocated {
+            self.bitmap[byte] &= !mask;
+            self.free_units = self.free_units.saturating_add(1);
+            self.dirty = true;
         }
-        self.dirty = true;
     }
 
     /// Tries to allocate `num_units` contiguous 64-byte slots, aligned to `align_units`.
     pub fn try_alloc(&mut self, num_units: usize, align_units: usize) -> Option<u64> {
-        if num_units == 0 || num_units > AMAP_BITS_PER_PAGE {
+        if num_units == 0 || num_units > self.free_units as usize {
             return None;
         }
         let step = align_units.max(1);
@@ -351,15 +361,16 @@ impl AMapManager {
         &self.pages
     }
 
-    /// Allocates a 64-byte-aligned data block of `aligned_size` bytes (O(1) amortized via next-fit hint).
+    /// Allocates a 64-byte-aligned data block of `aligned_size` bytes (strict O(1) amortized).
     pub fn alloc_block(&mut self, aligned_size: usize) -> PstResult<u64> {
         let size = align64(aligned_size as u64) as usize;
         let num_units = size / (AMAP_UNIT as usize);
         let len = self.pages.len();
-        let start_idx = self.alloc_hint.min(len.saturating_sub(1));
-        for offset in 0..len {
-            let idx = (start_idx + offset) % len;
-            if let Some(ib) = self.pages[idx].try_alloc(num_units, 1) {
+        let start_idx = self.alloc_hint.min(len);
+        for idx in start_idx..len {
+            if self.pages[idx].free_units as usize >= num_units
+                && let Some(ib) = self.pages[idx].try_alloc(num_units, 1)
+            {
                 self.alloc_hint = idx;
                 return Ok(ib);
             }
@@ -372,13 +383,14 @@ impl AMapManager {
         Ok(ib)
     }
 
-    /// Allocates a 512-byte-aligned page (for BBT / NBT).
+    /// Allocates a 512-byte-aligned page (for BBT / NBT) in O(1) amortized time.
     pub fn alloc_page(&mut self) -> PstResult<u64> {
         let len = self.pages.len();
-        let start_idx = self.alloc_hint.min(len.saturating_sub(1));
-        for offset in 0..len {
-            let idx = (start_idx + offset) % len;
-            if let Some(ib) = self.pages[idx].try_alloc(8, 8) {
+        let start_idx = self.alloc_hint.min(len);
+        for idx in start_idx..len {
+            if self.pages[idx].free_units >= 8
+                && let Some(ib) = self.pages[idx].try_alloc(8, 8)
+            {
                 self.alloc_hint = idx;
                 return Ok(ib);
             }
