@@ -1,0 +1,41 @@
+[package]
+name = "mailvault"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Killian Massa (Mki) <contact@mki.dev>"]
+description = "Pure-Rust Outlook PST/OST, EML, MBOX, and Maildir archive engine & CLI powered by rimio"
+repository = "https://github.com/mkidv/mailvault"
+homepage = "https://mki.dev"
+keywords = ["pst", "ost", "eml", "mbox", "outlook"]
+categories = ["email", "parser-implementations", "filesystem", "no-std"]
+
+[features]
+default = ["std", "cli"]
+alloc = ["rimio/alloc"]
+std = ["alloc", "rimio/std"]
+cli = ["std", "dep:clap"]
+
+[dependencies]
+rimio = { path = "../rim/rimio", version = "0.10.1", default-features = false }
+time = { version = "0.3", default-features = false }
+miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
+clap = { version = "4.5", features = ["derive"], optional = true }
+
+[dev-dependencies]
+criterion = { version = "0.8.1", features = ["html_reports"] }
+outlook-pst = "1.2.0"
+rimio = { path = "../rim/rimio", version = "0.10.1", features = ["std"] }
+tempfile = "3.20.0"
+
+[[bin]]
+name = "mailvault"
+path = "src/bin/mailvault.rs"
+required-features = ["cli"]
+
+[[bench]]
+name = "pst_bench"
+harness = false
+
+[lints.clippy]
+chunks_exact_to_as_chunks = "allow"
