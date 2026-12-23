@@ -104,9 +104,12 @@ impl<R: RimRead + ?Sized> RimRead for PstBlockRimRead<'_, R> {
 pub mod fs_io {
     use std::fs::{self, OpenOptions};
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use crate::error::{MailError, MailResult};
     use rimio::{FileRimIO, ReadOnlyFileRimIO};
+
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
     /// Sanitizes a single path segment (folder or attachment filename) against path traversal
     /// (`.`, `..`), control characters, illegal filesystem characters, and Windows reserved device names.
@@ -248,7 +251,8 @@ pub mod fs_io {
     }
 
     impl StagedFile {
-        /// Creates a temporary sibling file for `dst` and returns `(StagedFile, FileRimIO)`.
+        /// Creates a unique temporary sibling file (using `create_new` so it never clobbers an
+        /// existing file) for `dst` and returns `(StagedFile, FileRimIO)`.
         pub fn create(dst: impl AsRef<Path>, overwrite: bool) -> MailResult<(Self, FileRimIO)> {
             let dst_path = dst.as_ref().to_path_buf();
             if dst_path.exists() && !overwrite {
@@ -266,9 +270,23 @@ pub mod fs_io {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("mailvault");
-            let tmp_name = format!(".{base_name}.mailvault.tmp.{pid}");
-            let tmp_path = dst_path.with_file_name(tmp_name);
-            let io = create_rw(&tmp_path)?;
+
+            let (tmp_path, io) = loop {
+                let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let tmp_name = format!(".{base_name}.mailvault.tmp.{pid}.{seq}");
+                let candidate = dst_path.with_file_name(tmp_name);
+                match OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&candidate)
+                {
+                    Ok(f) => break (candidate, FileRimIO::new(f)),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            };
+
             Ok((
                 Self {
                     tmp_path,
@@ -285,21 +303,53 @@ pub mod fs_io {
             &self.tmp_path
         }
 
-        /// Atomically moves the staged file into its final destination.
+        /// Atomically moves the staged file into its final destination without a delete-before-rename
+        /// data-loss window.
         ///
         /// Call this only *after* dropping the associated `FileRimIO` handle.
         pub fn commit(mut self) -> MailResult<()> {
-            if self.dst_path.exists() {
-                if !self.overwrite {
-                    return Err(MailError::InvalidOperation(
-                        "destination file already exists (pass --overwrite to replace it)",
-                    ));
-                }
-                fs::remove_file(&self.dst_path)?;
+            if self.dst_path.exists() && !self.overwrite {
+                return Err(MailError::InvalidOperation(
+                    "destination file already exists (pass --overwrite to replace it)",
+                ));
             }
-            fs::rename(&self.tmp_path, &self.dst_path)?;
-            self.committed = true;
-            Ok(())
+
+            // Try direct atomic rename first (replaces destination atomically on Unix; succeeds on
+            // Windows when destination does not exist).
+            match fs::rename(&self.tmp_path, &self.dst_path) {
+                Ok(()) => {
+                    self.committed = true;
+                    return Ok(());
+                }
+                Err(_) if self.overwrite && self.dst_path.exists() => {}
+                Err(e) => return Err(e.into()),
+            }
+
+            // Fallback (e.g. Windows overwrite): park the existing destination under a unique
+            // sibling backup name, rename staged file into place, and restore the backup on error.
+            let pid = std::process::id();
+            let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let base_name = self
+                .dst_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("mailvault");
+            let bak_path = self
+                .dst_path
+                .with_file_name(format!(".{base_name}.mailvault.bak.{pid}.{seq}"));
+
+            fs::rename(&self.dst_path, &bak_path)?;
+            match fs::rename(&self.tmp_path, &self.dst_path) {
+                Ok(()) => {
+                    self.committed = true;
+                    let _ = fs::remove_file(&bak_path);
+                    Ok(())
+                }
+                Err(e) => {
+                    let _ = fs::rename(&bak_path, &self.dst_path);
+                    Err(e.into())
+                }
+            }
         }
     }
 

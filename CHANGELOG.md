@@ -5,6 +5,14 @@ All notable changes to **MailVault** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.1] - 2026-12-23
+
+### Fixed
+- **`[MS-PST]` §2.4.7.6 Named Properties Hash Buckets (`NameIdMap::to_pc`)**: Hash bucket entries (`0x1000+`) for string-named properties now store the UTF-16LE CRC-32 (`hash_base`) in `dwPropertyID`, while the Entry Stream (`0x0003`) continues to store the byte offset into `PR_NAMEID_STREAM_STRING`.
+- **Non-Destructive Temp Staging & Safe Replacement (`fs_io::StagedFile`)**:
+  - `StagedFile::create` now allocates unique sibling paths using `create_new` (`O_EXCL`), preventing accidental truncation of existing temporary files.
+  - `StagedFile::commit` attempts direct atomic `rename` first and, on platforms requiring replacement fallback (e.g. Windows), parks the previous destination under a sibling backup with rollback on error instead of deleting before renaming.
+
 ## [0.7.0] - 2026-12-23
 
 ### Added

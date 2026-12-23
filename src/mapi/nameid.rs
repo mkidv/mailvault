@@ -226,11 +226,16 @@ impl NameIdMap {
             raw_entry[6..8].copy_from_slice(&w_prop_idx.to_le_bytes());
             entry_stream.extend_from_slice(&raw_entry);
 
+            // [MS-PST] §2.4.7.6: Hash bucket entries store the CRC-32 of the UTF-16LE name
+            // (hash_base) in dwPropertyID for string-named properties, while the Entry Stream
+            // stores the byte offset into PR_NAMEID_STREAM_STRING.
+            let mut bucket_entry = raw_entry;
+            bucket_entry[0..4].copy_from_slice(&hash_base.to_le_bytes());
             let bucket_idx = ((hash_base ^ (w_guid_and_n as u32)) % bucket_count) as u16;
             buckets
                 .entry(0x1000u16.wrapping_add(bucket_idx))
                 .or_default()
-                .extend_from_slice(&raw_entry);
+                .extend_from_slice(&bucket_entry);
         }
 
         let mut pc = PropertyContext::new();

@@ -694,6 +694,14 @@ fn test_cow_crash_safety_read_mode_and_path_hardening() {
     assert!(!tmp_path.exists());
     assert!(!staged_dst.exists());
 
+    // StagedFile overwrite safely replaces existing file without leaving backup artifacts
+    let (staged_ow, mut staged_io) = fs_io::StagedFile::create(&existing, true).unwrap();
+    staged_io.write_at(0, b"replaced").unwrap();
+    staged_io.flush().unwrap();
+    drop(staged_io);
+    staged_ow.commit().unwrap();
+    assert_eq!(std::fs::read(&existing).unwrap(), b"replaced");
+
     assert_eq!(fs_io::sanitize_path_segment(".."), "_");
     assert_eq!(fs_io::sanitize_path_segment("."), "_");
     assert_eq!(fs_io::sanitize_path_segment("CON.txt"), "_CON.txt");
@@ -791,12 +799,30 @@ fn test_named_props_remapping_on_merge_and_streaming_attachment_extract() {
     assert_checker_clean(&mut merged);
 
     let mut reader = MapiStore::open(&mut merged).unwrap();
-    let merged_map = NameIdMap::from_pc(&reader.read_name_to_id_map().unwrap());
+    let merged_pc = reader.read_name_to_id_map().unwrap();
+    let merged_map = NameIdMap::from_pc(&merged_pc);
     let id_a = merged_map.get_id(&key_cat_a).expect("missing CategoryA");
     let id_b = merged_map.get_id(&key_cat_b).expect("missing CategoryB");
     let id_num = merged_map.get_id(&key_num).expect("missing Custom(0x9001)");
     assert_ne!(id_a, id_b);
     assert_ne!(id_a, id_num);
+
+    // [MS-PST] §2.4.7.6: Verify string-named hash bucket entry stores CRC-32(UTF-16LE) in dwPropertyID
+    let cat_a_crc = mailvault::crc::compute_crc(&mailvault::ltp::encode_utf16le("CategoryA"));
+    let w_guid_and_n: u16 = (2 << 1) | 1; // PsPublicStrings (2) + string bit (1)
+    let bucket_idx = ((cat_a_crc ^ (w_guid_and_n as u32)) % merged_map.bucket_count) as u16;
+    let bucket_bytes = merged_pc
+        .get_binary(0x1000u16.wrapping_add(bucket_idx))
+        .expect("missing hash bucket for CategoryA");
+    let expected_prop_idx = id_a - 0x8000;
+    assert!(
+        bucket_bytes.chunks_exact(8).any(|c| {
+            u32::from_le_bytes(c[0..4].try_into().unwrap()) == cat_a_crc
+                && u16::from_le_bytes(c[4..6].try_into().unwrap()) == w_guid_and_n
+                && u16::from_le_bytes(c[6..8].try_into().unwrap()) == expected_prop_idx
+        }),
+        "hash bucket entry must store CRC-32(UTF-16LE) in dwPropertyID"
+    );
 
     let inbox_nid = reader
         .walk_folders()
