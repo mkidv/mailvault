@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `ReadMode::Strict` (default) now propagates recipient-table, attachment, and embedded-message read errors instead of silently returning incomplete messages; `ReadMode::BestEffort` opts into partial message recovery.
 - **Path Traversal Hardening (`fs_io::sanitize_path_segment`)**:
   - Neutralizes `.`, `..`, control characters, illegal path characters, and Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1-9`, `LPT1-9`) in `extract_attachments` and `pst_to_maildir`, with output-directory confinement checks.
+- **Named Properties Lookup & Remapping (`NameIdMap`)**:
+  - Full `[MS-PST]` §2.4.7 parser, serializer (GUID/Entry/String + `0x1000+` hash buckets), canonical `(GUID, kind)` merger, and `remap_message_props` wired into `merge_psts` and append-mode `ost_to_pst`.
+- **Streaming Attachment Extraction (`PstBlockRimRead`)**:
+  - Added `MapiStore::list_message_attachments` (`AttachmentStreamRef` / `AttachmentDataRef::StreamBid`) and `MapiStore::open_attachment_stream`; `extract_attachments` now streams large subnode-backed attachments in bounded 64 KiB chunks directly to disk without full-payload RAM allocation.
 
 ### Fixed
 - **Copy-on-Write Crash Safety (`NdbStore::flush`)**: Previous BBT/NBT pages are now freed in `AMap` only *after* new BBT/NBT trees are written on disjoint offsets, preserving old roots on disk if a crash occurs before header commit.

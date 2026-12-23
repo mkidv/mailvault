@@ -325,8 +325,8 @@ pub fn extract_attachments<R: RimRead + ?Sized>(
             if !summary.has_attachments || !filter.matches_summary(&summary) {
                 continue;
             }
-            let msg = match reader.read_message(mid) {
-                Ok(m) => m,
+            let attachments = match reader.list_message_attachments(mid) {
+                Ok(atts) => atts,
                 Err(_) if filter.skip_corrupted => {
                     stats.messages_failed += 1;
                     continue;
@@ -334,7 +334,7 @@ pub fn extract_attachments<R: RimRead + ?Sized>(
                 Err(e) => return Err(e),
             };
             stats.messages_scanned += 1;
-            if msg.attachments.is_empty() {
+            if attachments.is_empty() {
                 continue;
             }
             let mut folder_dir = PathBuf::from(base);
@@ -345,15 +345,8 @@ pub fn extract_attachments<R: RimRead + ?Sized>(
             }
             fs::create_dir_all(&folder_dir)?;
 
-            for (idx, att) in msg.attachments.iter().enumerate() {
-                let data = if let Some(emb) = &att.embedded_message {
-                    crate::eml::write_eml(emb)
-                } else {
-                    att.data.clone()
-                };
-                if data.is_empty() {
-                    continue;
-                }
+            let mut chunk_buf = alloc::vec![0u8; 64 * 1024];
+            for (idx, att) in attachments.into_iter().enumerate() {
                 let safe_name = crate::io_ext::fs_io::sanitize_path_segment(&att.filename);
                 let fname = alloc::format!("{mid:08x}_{idx}_{safe_name}");
                 let dest = folder_dir.join(fname);
@@ -362,9 +355,44 @@ pub fn extract_attachments<R: RimRead + ?Sized>(
                         "extracted attachment path escapes output directory",
                     ));
                 }
-                fs::write(&dest, &data)?;
-                stats.attachments_extracted += 1;
-                stats.bytes_written += data.len() as u64;
+
+                match att.data {
+                    crate::mapi::AttachmentDataRef::StreamBid(bid) => {
+                        let mut stream = reader.open_attachment_stream(bid)?;
+                        let total = stream.total_size()?;
+                        if total == 0 {
+                            continue;
+                        }
+                        let mut out = std::io::BufWriter::new(fs::File::create(&dest)?);
+                        let mut off = 0u64;
+                        while off < total {
+                            let n = ((total - off) as usize).min(chunk_buf.len());
+                            stream.read_at(off, &mut chunk_buf[..n])?;
+                            std::io::Write::write_all(&mut out, &chunk_buf[..n])?;
+                            off += n as u64;
+                        }
+                        std::io::Write::flush(&mut out)?;
+                        stats.attachments_extracted += 1;
+                        stats.bytes_written += total;
+                    }
+                    crate::mapi::AttachmentDataRef::Inline(data) => {
+                        if data.is_empty() {
+                            continue;
+                        }
+                        fs::write(&dest, &data)?;
+                        stats.attachments_extracted += 1;
+                        stats.bytes_written += data.len() as u64;
+                    }
+                    crate::mapi::AttachmentDataRef::Embedded(emb) => {
+                        let data = crate::eml::write_eml(&emb);
+                        if data.is_empty() {
+                            continue;
+                        }
+                        fs::write(&dest, &data)?;
+                        stats.attachments_extracted += 1;
+                        stats.bytes_written += data.len() as u64;
+                    }
+                }
             }
         }
     }

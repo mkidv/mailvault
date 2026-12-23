@@ -47,9 +47,10 @@ pub use jobs::{ExtractStats, extract_attachments};
 #[cfg(feature = "std")]
 pub use maildir::{maildir_to_pst, pst_to_maildir};
 pub use mapi::{
-    FolderInfo, MapiAppointment, MapiAttachment, MapiContact, MapiMessage, MapiRecipient,
-    MapiStore, MapiStoreMut, MapiTask, ReadMode, RecipientType, decompress_rtf,
-    extract_html_from_rtf,
+    AttachmentDataRef, AttachmentStreamRef, FolderInfo, MapiAppointment, MapiAttachment,
+    MapiContact, MapiMessage, MapiRecipient, MapiStore, MapiStoreMut, MapiTask, NameIdMap,
+    NamedPropGuid, NamedPropKey, NamedPropKind, ReadMode, RecipientType, decompress_rtf,
+    extract_html_from_rtf, remap_message_props,
 };
 pub use mbox::{format_mbox_entry, split_mbox_bytes};
 #[cfg(feature = "std")]
@@ -59,16 +60,17 @@ pub mod prelude {
     #[cfg(feature = "std")]
     pub use super::fs_io;
     pub use super::{
-        ArchiveJob, ArchiveProgress, ArchiveStats, CheckFinding, CheckOptions, CheckReport,
-        CheckSeverity, CompactJob, CryptMethod, EmlChecker, FolderInfo, MailChecker, MailError,
-        MailFilter, MailResult, MapiAppointment, MapiAttachment, MapiContact, MapiMessage,
-        MapiRecipient, MapiStore, MapiStoreMut, MapiTask, MergeJob, MessageSummary,
+        ArchiveJob, ArchiveProgress, ArchiveStats, AttachmentDataRef, AttachmentStreamRef,
+        CheckFinding, CheckOptions, CheckReport, CheckSeverity, CompactJob, CryptMethod,
+        EmlChecker, FolderInfo, MailChecker, MailError, MailFilter, MailResult, MapiAppointment,
+        MapiAttachment, MapiContact, MapiMessage, MapiRecipient, MapiStore, MapiStoreMut, MapiTask,
+        MergeJob, MessageSummary, NameIdMap, NamedPropGuid, NamedPropKey, NamedPropKind,
         PstBlockRimRead, PstChecker, PstError, PstFilter, PstResult, ReadMode, RecipientType,
         SplitJob, SplitPartStats, SplitStats, SplitStrategy, compact_pst, compact_pst_with_filter,
         compact_pst_with_progress, decompress_rtf, deduplicate_pst, eml_to_pst,
         extract_html_from_rtf, format_mbox_entry, merge_psts, merge_psts_with_progress,
         message_dedup_key, ost_to_pst, ost_to_pst_with_progress, parse_eml, pst_to_eml,
-        split_mbox_bytes, split_pst, split_pst_with_progress, write_eml,
+        remap_message_props, split_mbox_bytes, split_pst, split_pst_with_progress, write_eml,
     };
     #[cfg(feature = "std")]
     pub use super::{

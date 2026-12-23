@@ -2,7 +2,7 @@
 
 //! O(1)-RAM streaming archive, merge, compact, deduplicate, and EML helpers.
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -11,14 +11,15 @@ use crate::eml::{parse_eml, write_eml};
 use crate::error::PstResult;
 use crate::filter::PstFilter;
 use crate::ltp::TcRow;
-use crate::mapi::{MapiStore, MapiStoreMut};
+use crate::mapi::{MapiStore, MapiStoreMut, NameIdMap, remap_message_props};
 use rimio::{RimIO, RimRead};
 
 use super::ROW_COMMIT_CHUNK;
 use super::dedup::{ReadDecision, index_existing_keys, try_read_filtered_message};
 use super::stats::{ArchiveProgress, ArchiveStats};
 
-/// Streams all matching messages from `reader` into an already-open `writer` with O(1) message RAM.
+/// Streams all matching messages from `reader` into an already-open `writer` with bounded message RAM.
+#[allow(clippy::too_many_arguments)]
 fn stream_store_into_writer<
     R: RimRead + ?Sized,
     IO: RimIO + ?Sized,
@@ -27,6 +28,7 @@ fn stream_store_into_writer<
     reader: &mut MapiStore<'_, R>,
     writer: &mut MapiStoreMut<'_, IO>,
     filter: &PstFilter,
+    prop_remap: &BTreeMap<u16, u16>,
     seen_keys: &mut BTreeSet<String>,
     stats: &mut ArchiveStats,
     on_progress: &mut F,
@@ -51,7 +53,7 @@ fn stream_store_into_writer<
         let mut unread_added = 0u32;
 
         for msg_nid in msg_nids {
-            let msg = match try_read_filtered_message(reader, msg_nid, filter, seen_keys)? {
+            let mut msg = match try_read_filtered_message(reader, msg_nid, filter, seen_keys)? {
                 ReadDecision::Copy(m) => *m,
                 ReadDecision::SkippedFilter => {
                     stats.messages_skipped_filter += 1;
@@ -66,6 +68,9 @@ fn stream_store_into_writer<
                     continue;
                 }
             };
+            if !prop_remap.is_empty() {
+                remap_message_props(&mut msg, prop_remap);
+            }
 
             let dst_nid = match target_folder_nid {
                 Some(id) => id,
@@ -144,8 +149,24 @@ pub fn ost_to_pst_with_progress<
     }
 
     let mut reader = MapiStore::open(src_io)?;
+    let mut prop_remap: BTreeMap<u16, u16> = BTreeMap::new();
     let mut writer = if append {
-        MapiStoreMut::open_append(dst_io)?
+        let mut w = MapiStoreMut::open_append(dst_io)?;
+        if let Ok(src_pc) = reader.read_name_to_id_map() {
+            let src_map = NameIdMap::from_pc(&src_pc);
+            if !src_map.is_empty() {
+                let mut dst_map = w
+                    .read_name_to_id_map()
+                    .map(|pc| NameIdMap::from_pc(&pc))
+                    .unwrap_or_default();
+                let before = dst_map.len();
+                prop_remap = dst_map.merge_from(&src_map);
+                if dst_map.len() != before {
+                    let _ = w.set_name_to_id_map(&dst_map.to_pc());
+                }
+            }
+        }
+        w
     } else {
         let mut w = MapiStoreMut::create(dst_io, display_name, crypt)?;
         if let Ok(nameid) = reader.read_name_to_id_map() {
@@ -159,6 +180,7 @@ pub fn ost_to_pst_with_progress<
         &mut reader,
         &mut writer,
         filter,
+        &prop_remap,
         &mut seen_keys,
         &mut stats,
         &mut on_progress,
@@ -202,25 +224,47 @@ pub fn merge_psts_with_progress<IO: RimIO + ?Sized, F: FnMut(&ArchiveProgress<'_
     } else {
         MapiStoreMut::create(dst_io, display_name, crypt)?
     };
-    let mut copied_nameid = append;
+    let mut dst_nameid = if append {
+        writer
+            .read_name_to_id_map()
+            .map(|pc| NameIdMap::from_pc(&pc))
+            .unwrap_or_default()
+    } else {
+        NameIdMap::new()
+    };
+    let mut nameid_dirty = false;
     let mut stats = ArchiveStats::default();
 
     for src in sources.iter_mut() {
         let mut reader = MapiStore::open(*src)?;
-        if !copied_nameid {
-            if let Ok(nameid) = reader.read_name_to_id_map() {
-                let _ = writer.set_name_to_id_map(&nameid);
+        let prop_remap = if let Ok(src_pc) = reader.read_name_to_id_map() {
+            let src_map = NameIdMap::from_pc(&src_pc);
+            if !src_map.is_empty() {
+                let before = dst_nameid.len();
+                let remap = dst_nameid.merge_from(&src_map);
+                if dst_nameid.len() != before {
+                    nameid_dirty = true;
+                }
+                remap
+            } else {
+                BTreeMap::new()
             }
-            copied_nameid = true;
-        }
+        } else {
+            BTreeMap::new()
+        };
         stream_store_into_writer(
             &mut reader,
             &mut writer,
             filter,
+            &prop_remap,
             &mut seen_keys,
             &mut stats,
             &mut on_progress,
         )?;
+    }
+
+    if nameid_dirty {
+        let _ = writer.set_name_to_id_map(&dst_nameid.to_pc());
     }
 
     writer.flush()?;

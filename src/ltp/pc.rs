@@ -142,10 +142,25 @@ impl PropertyContext {
         bid_data: u64,
         bid_sub: u64,
     ) -> PstResult<Self> {
+        let (pc, _) = Self::read_from_reader_deferring(ndb, bid_data, bid_sub, None)?;
+        Ok(pc)
+    }
+
+    /// Reads a Property Context from an `NdbReader`, optionally deferring a subnode-backed
+    /// binary property (`defer_prop_id`) so callers can stream it via `NdbReader::open_data_stream`
+    /// without loading multi-megabyte payloads into RAM.
+    pub fn read_from_reader_deferring<R: RimRead + ?Sized>(
+        ndb: &mut NdbReader<'_, R>,
+        bid_data: u64,
+        bid_sub: u64,
+        defer_prop_id: Option<u16>,
+    ) -> PstResult<(Self, Option<u64>)> {
         let format = ndb.format;
         let blocks = ndb.read_data_blocks(bid_data)?;
         let subnodes = ndb.read_subnodes(bid_sub)?;
-        Self::parse_with_subnodes(blocks, format, &subnodes, |bid| ndb.read_data_tree(bid))
+        Self::parse_with_subnodes(blocks, format, &subnodes, defer_prop_id, |bid| {
+            ndb.read_data_tree(bid)
+        })
     }
 
     /// Reads a Property Context from an `NdbStore` given the node's `(bid_data, bid_sub)`.
@@ -156,17 +171,23 @@ impl PropertyContext {
     ) -> PstResult<Self> {
         let blocks = ndb.read_data_blocks(bid_data)?;
         let subnodes = ndb.read_subnodes(bid_sub)?;
-        Self::parse_with_subnodes(blocks, crate::ndb::PstFormat::Unicode23, &subnodes, |bid| {
-            ndb.read_data_tree(bid)
-        })
+        let (pc, _) = Self::parse_with_subnodes(
+            blocks,
+            crate::ndb::PstFormat::Unicode23,
+            &subnodes,
+            None,
+            |bid| ndb.read_data_tree(bid),
+        )?;
+        Ok(pc)
     }
 
     fn parse_with_subnodes<F>(
         blocks: Vec<Vec<u8>>,
         format: crate::ndb::PstFormat,
         subnodes: &BTreeMap<u32, SlEntry>,
+        defer_prop_id: Option<u16>,
         mut read_block_tree: F,
-    ) -> PstResult<Self>
+    ) -> PstResult<(Self, Option<u64>)>
     where
         F: FnMut(u64) -> PstResult<Vec<u8>>,
     {
@@ -176,6 +197,7 @@ impl PropertyContext {
         }
         let entries = read_bth(&hn, hn.hid_user_root)?;
         let mut pc = PropertyContext::new();
+        let mut deferred_bid = None;
 
         for (k, v) in entries {
             if k.len() != 2 || v.len() != 6 {
@@ -184,6 +206,16 @@ impl PropertyContext {
             let prop_id = u16::from_le_bytes(k[0..2].try_into().unwrap());
             let prop_type = u16::from_le_bytes(v[0..2].try_into().unwrap());
             let dw_value_hnid = u32::from_le_bytes(v[2..6].try_into().unwrap());
+
+            if defer_prop_id == Some(prop_id)
+                && !is_inline_pc_type(prop_type)
+                && dw_value_hnid != 0
+                && !is_hid(dw_value_hnid)
+                && let Some(sl) = subnodes.get(&dw_value_hnid)
+            {
+                deferred_bid = Some(sl.bid_data);
+                continue;
+            }
 
             let data = if is_inline_pc_type(prop_type) {
                 match prop_type {
@@ -205,7 +237,7 @@ impl PropertyContext {
             pc.props.insert(prop_id, RawProp { prop_type, data });
         }
 
-        Ok(pc)
+        Ok((pc, deferred_bid))
     }
 
     /// Serializes this Property Context into HN blocks and merges any overflow subnodes into `subnodes`.

@@ -25,6 +25,27 @@ pub struct MessageHeader {
     pub size: u32,
 }
 
+/// Payload reference for a lazy attachment descriptor returned by [`MapiStore::list_message_attachments`].
+#[derive(Debug, Clone)]
+pub enum AttachmentDataRef {
+    /// Small attachment stored inline in the attachment Heap-on-Node (`< ~3.5 KiB`).
+    Inline(Vec<u8>),
+    /// Large attachment backed by an NDB block tree; open with [`MapiStore::open_attachment_stream`].
+    StreamBid(u64),
+    /// Embedded MAPI message (`ATTACH_EMBEDDED_MSG`).
+    Embedded(Box<MapiMessage>),
+}
+
+/// Attachment metadata + lazy payload reference avoiding eager allocation of large binary blobs.
+#[derive(Debug, Clone)]
+pub struct AttachmentStreamRef {
+    pub att_nid: u32,
+    pub filename: String,
+    pub mime_type: String,
+    pub content_id: Option<String>,
+    pub data: AttachmentDataRef,
+}
+
 /// Controls how [`MapiStore`] reacts to corrupted recipient tables, attachments, or embedded messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReadMode {
@@ -506,6 +527,130 @@ impl<'a, R: RimRead + ?Sized> MapiStore<'a, R> {
             rtf_compressed,
             extra_props,
         })
+    }
+
+    /// Lists a message's attachments without loading large subnode-backed binary payloads into RAM.
+    ///
+    /// Large attachments return [`AttachmentDataRef::StreamBid`], which can be streamed leaf-by-leaf
+    /// via [`Self::open_attachment_stream`].
+    pub fn list_message_attachments(
+        &mut self,
+        message_nid: u32,
+    ) -> PstResult<Vec<AttachmentStreamRef>> {
+        let entry = *self
+            .ndb
+            .get_node(message_nid)
+            .ok_or(PstError::NotFound("message NID"))?;
+        let subnodes = self.ndb.read_subnodes(entry.bid_sub)?;
+        let Some(att_tbl_sl) = subnodes.get(&NID_ATTACHMENT_TABLE) else {
+            return Ok(Vec::new());
+        };
+        if att_tbl_sl.bid_data == 0 {
+            return Ok(Vec::new());
+        }
+        let tc = match TableContext::read_from_reader(
+            &mut self.ndb,
+            att_tbl_sl.bid_data,
+            att_tbl_sl.bid_sub,
+        ) {
+            Ok(tc) => tc,
+            Err(_) if self.read_mode == ReadMode::BestEffort => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+
+        let mut out = Vec::new();
+        for row in tc.rows {
+            let att_nid = row.row_id;
+            let Some(att_sl) = subnodes.get(&att_nid) else {
+                if self.read_mode == ReadMode::Strict {
+                    return Err(PstError::Corrupted(
+                        "attachment table references missing subnode",
+                    ));
+                }
+                continue;
+            };
+            let (att_pc, deferred_bid) = match PropertyContext::read_from_reader_deferring(
+                &mut self.ndb,
+                att_sl.bid_data,
+                att_sl.bid_sub,
+                Some(PR_ATTACH_DATA_BIN),
+            ) {
+                Ok(pair) => pair,
+                Err(_) if self.read_mode == ReadMode::BestEffort => continue,
+                Err(e) => return Err(e),
+            };
+
+            let method = att_pc.get_u32(PR_ATTACH_METHOD).unwrap_or(ATTACH_BY_VALUE);
+            let filename = att_pc
+                .get_string(PR_ATTACH_LONG_FILENAME)
+                .or_else(|| att_pc.get_string(PR_ATTACH_FILENAME))
+                .or_else(|| att_pc.get_string(PR_DISPLAY_NAME))
+                .unwrap_or_else(|| {
+                    if method == ATTACH_EMBEDDED_MSG {
+                        String::from("attached_message.eml")
+                    } else {
+                        String::from("attachment.bin")
+                    }
+                });
+            let mime_type = att_pc.get_string(PR_ATTACH_MIME_TAG).unwrap_or_else(|| {
+                if method == ATTACH_EMBEDDED_MSG {
+                    String::from("message/rfc822")
+                } else {
+                    String::from("application/octet-stream")
+                }
+            });
+            let content_id = att_pc.get_string(PR_ATTACH_CONTENT_ID);
+
+            let data = if method == ATTACH_EMBEDDED_MSG {
+                let mut embedded = None;
+                if let Some(obj_bytes) = att_pc.get_binary(PR_ATTACH_DATA_OBJ)
+                    && obj_bytes.len() >= 4
+                {
+                    let emb_nid = u32::from_le_bytes(obj_bytes[0..4].try_into().unwrap());
+                    let emb_res = self.ndb.read_subnodes(att_sl.bid_sub).and_then(|att_subs| {
+                        let emb_sl = att_subs
+                            .get(&emb_nid)
+                            .ok_or(PstError::NotFound("embedded message subnode"))?;
+                        self.read_message_from_bids(emb_nid, emb_sl.bid_data, emb_sl.bid_sub, 1)
+                    });
+                    match emb_res {
+                        Ok(emb_msg) => embedded = Some(Box::new(emb_msg)),
+                        Err(_) if self.read_mode == ReadMode::BestEffort => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                match embedded {
+                    Some(emb) => AttachmentDataRef::Embedded(emb),
+                    None => AttachmentDataRef::Inline(Vec::new()),
+                }
+            } else if let Some(bid) = deferred_bid {
+                AttachmentDataRef::StreamBid(bid)
+            } else {
+                let bytes = att_pc
+                    .get_binary(PR_ATTACH_DATA_BIN)
+                    .map(|b| b.to_vec())
+                    .unwrap_or_default();
+                AttachmentDataRef::Inline(bytes)
+            };
+
+            out.push(AttachmentStreamRef {
+                att_nid,
+                filename,
+                mime_type,
+                content_id,
+                data,
+            });
+        }
+
+        Ok(out)
+    }
+
+    /// Opens a leaf-by-leaf [`crate::io_ext::PstBlockRimRead`] stream over a deferred attachment BID.
+    pub fn open_attachment_stream(
+        &mut self,
+        bid: u64,
+    ) -> PstResult<crate::io_ext::PstBlockRimRead<'_, R>> {
+        self.ndb.open_data_stream(bid)
     }
 
     /// Walks the entire IPM folder hierarchy recursively, returning `(path, FolderInfo)` pairs.

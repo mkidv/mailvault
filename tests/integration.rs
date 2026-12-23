@@ -707,3 +707,142 @@ fn test_cow_crash_safety_read_mode_and_path_hardening() {
         .sent_at_unix(1_710_000_000);
     assert_ne!(message_dedup_key(&m_a), message_dedup_key(&m_b));
 }
+
+#[test]
+fn test_named_props_remapping_on_merge_and_streaming_attachment_extract() {
+    let guid_custom = [
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF,
+        0x01,
+    ];
+    let key_cat_a = NamedPropKey {
+        guid: NamedPropGuid::PsPublicStrings,
+        kind: NamedPropKind::String("CategoryA".into()),
+    };
+    let key_cat_b = NamedPropKey {
+        guid: NamedPropGuid::PsPublicStrings,
+        kind: NamedPropKind::String("CategoryB".into()),
+    };
+    let key_num = NamedPropKey {
+        guid: NamedPropGuid::Custom(guid_custom),
+        kind: NamedPropKind::Numerical(0x9001),
+    };
+
+    // Source 1: 0x8000 -> CategoryA, 0x8001 -> Custom(0x9001)
+    let mut src1 = SparseRimIO::new(4 * 1024 * 1024);
+    let big_payload: Vec<u8> = (0..50_000).map(|i| ((i * 37) % 251) as u8).collect();
+    {
+        let mut s1 = MapiStoreMut::create(&mut src1, "Src1", CryptMethod::Permute).unwrap();
+        let mut map1 = NameIdMap::new();
+        map1.insert_with_id(0x8000, key_cat_a.clone());
+        map1.insert_with_id(0x8001, key_num.clone());
+        s1.set_name_to_id_map(&map1.to_pc()).unwrap();
+
+        let inbox = s1.inbox_nid.unwrap();
+        let mut m1 = MapiMessage::new("From Src1")
+            .body_plain("Hello 1")
+            .attachment(MapiAttachment::new(
+                "large.bin",
+                "application/octet-stream",
+                big_payload.clone(),
+            ));
+        m1.extra_props.insert(
+            0x8000,
+            mailvault::ltp::RawProp::new(mailvault::ltp::PT_LONG, 101u32.to_le_bytes().to_vec()),
+        );
+        m1.extra_props.insert(
+            0x8001,
+            mailvault::ltp::RawProp::new(mailvault::ltp::PT_LONG, 202u32.to_le_bytes().to_vec()),
+        );
+        s1.add_message(inbox, &m1).unwrap();
+        s1.flush().unwrap();
+    }
+
+    // Source 2: 0x8000 -> CategoryB (CONFLICT!), 0x8002 -> CategoryA (ALIAS at different ID!)
+    let mut src2 = SparseRimIO::new(4 * 1024 * 1024);
+    {
+        let mut s2 = MapiStoreMut::create(&mut src2, "Src2", CryptMethod::Permute).unwrap();
+        let mut map2 = NameIdMap::new();
+        map2.insert_with_id(0x8000, key_cat_b.clone());
+        map2.insert_with_id(0x8002, key_cat_a.clone());
+        s2.set_name_to_id_map(&map2.to_pc()).unwrap();
+
+        let inbox = s2.inbox_nid.unwrap();
+        let mut m2 = MapiMessage::new("From Src2").body_plain("Hello 2");
+        m2.extra_props.insert(
+            0x8000,
+            mailvault::ltp::RawProp::new(mailvault::ltp::PT_LONG, 303u32.to_le_bytes().to_vec()),
+        );
+        m2.extra_props.insert(
+            0x8002,
+            mailvault::ltp::RawProp::new(mailvault::ltp::PT_LONG, 404u32.to_le_bytes().to_vec()),
+        );
+        s2.add_message(inbox, &m2).unwrap();
+        s2.flush().unwrap();
+    }
+
+    // Merge both sources and verify NameIdMap + remapped message properties
+    let mut merged = SparseRimIO::new(8 * 1024 * 1024);
+    let mstats = MergeJob::new(&mut merged)
+        .add_source(&mut src1)
+        .add_source(&mut src2)
+        .run()
+        .unwrap();
+    assert_eq!(mstats.messages_copied, 2);
+    assert_checker_clean(&mut merged);
+
+    let mut reader = MapiStore::open(&mut merged).unwrap();
+    let merged_map = NameIdMap::from_pc(&reader.read_name_to_id_map().unwrap());
+    let id_a = merged_map.get_id(&key_cat_a).expect("missing CategoryA");
+    let id_b = merged_map.get_id(&key_cat_b).expect("missing CategoryB");
+    let id_num = merged_map.get_id(&key_num).expect("missing Custom(0x9001)");
+    assert_ne!(id_a, id_b);
+    assert_ne!(id_a, id_num);
+
+    let inbox_nid = reader
+        .walk_folders()
+        .unwrap()
+        .into_iter()
+        .find(|(p, _)| p == "Inbox")
+        .unwrap()
+        .1
+        .nid;
+    let nids = reader.list_message_nids(inbox_nid).unwrap();
+    assert_eq!(nids.len(), 2);
+
+    let mut saw_src1 = false;
+    let mut saw_src2 = false;
+    for mid in nids {
+        let m = reader.read_message(mid).unwrap();
+        if m.subject == "From Src1" {
+            assert_eq!(m.extra_props.get(&id_a).unwrap().data, 101u32.to_le_bytes());
+            assert_eq!(
+                m.extra_props.get(&id_num).unwrap().data,
+                202u32.to_le_bytes()
+            );
+            // Also verify lazy attachment listing returns StreamBid for the 50 KiB attachment
+            let lazy_atts = reader.list_message_attachments(mid).unwrap();
+            assert_eq!(lazy_atts.len(), 1);
+            assert!(matches!(lazy_atts[0].data, AttachmentDataRef::StreamBid(_)));
+            saw_src1 = true;
+        } else if m.subject == "From Src2" {
+            assert_eq!(m.extra_props.get(&id_b).unwrap().data, 303u32.to_le_bytes());
+            assert_eq!(m.extra_props.get(&id_a).unwrap().data, 404u32.to_le_bytes());
+            saw_src2 = true;
+        }
+    }
+    assert!(saw_src1 && saw_src2);
+
+    // Verify streaming extract_attachments reproduces the 50 KiB payload byte-for-byte
+    drop(reader);
+    let dir = tempfile::tempdir().unwrap();
+    let estats = extract_attachments(&mut merged, dir.path(), &MailFilter::new()).unwrap();
+    assert_eq!(estats.attachments_extracted, 1);
+    assert_eq!(estats.bytes_written, big_payload.len() as u64);
+    let extracted_file = std::fs::read_dir(dir.path().join("Inbox"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(std::fs::read(extracted_file).unwrap(), big_payload);
+}

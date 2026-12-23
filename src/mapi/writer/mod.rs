@@ -158,8 +158,18 @@ impl<'a, IO: RimIO + ?Sized> MapiStoreMut<'a, IO> {
         self.ndb.flush()
     }
 
+    /// Reads the store's current `NID_NAME_TO_ID_MAP` (`0x0061`) Property Context.
+    pub fn read_name_to_id_map(&mut self) -> PstResult<PropertyContext> {
+        let entry = *self
+            .ndb
+            .nbt
+            .get(&NID_NAME_TO_ID_MAP)
+            .ok_or(PstError::NotFound("NID_NAME_TO_ID_MAP (0x0061)"))?;
+        PropertyContext::read_from_store(&mut self.ndb, entry.bid_data, entry.bid_sub)
+    }
+
     /// Replaces the store's `NID_NAME_TO_ID_MAP` (`0x0061`) with a Named Property map
-    /// copied from a source `.ost`/`.pst`.
+    /// copied or merged from source `.ost`/`.pst` stores.
     pub fn set_name_to_id_map(&mut self, pc: &PropertyContext) -> PstResult<()> {
         self.write_pc_node(NID_NAME_TO_ID_MAP, 0, pc)
     }
