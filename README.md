@@ -210,7 +210,7 @@ Library-only `no_std + alloc` usage (no `clap`, no `std`):
 
 ```toml
 [dependencies]
-mailvault = { version = "0.6", default-features = false, features = ["alloc"] }
+mailvault = { version = "0.7", default-features = false, features = ["alloc"] }
 ```
 
 ---
