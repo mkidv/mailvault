@@ -13,6 +13,9 @@ const MAGIC_COMPRESSED: u32 = 0x7546_5A4C; // "LZFu"
 /// `[MS-OXRTFCP] §2.1.3.1.1` 207-byte pre-populated LZFu dictionary.
 const INIT_DICT: &[u8; 207] = b"{\\rtf1\\ansi\\mac\\deff0\\deftab720{\\fonttbl;}{\\f0\\fnil \\froman \\fswiss \\fmodern \\fscript \\fdecor MS Sans SerifSymbolArialTimes New RomanCourier{\\colortbl\\red0\\green0\\blue0\r\n\\par \\pard\\plain\\f0\\fs20\\b\\i\\u\\tab\\tx";
 
+/// Maximum decompressed RTF size allowed from a single `PR_RTF_COMPRESSED` payload (64 MiB).
+const MAX_RTF_DECOMPRESSED: usize = 64 * 1024 * 1024;
+
 /// Decompresses a `[MS-OXRTFCP]` `PR_RTF_COMPRESSED` payload into raw RTF bytes.
 pub fn decompress_rtf(input: &[u8]) -> PstResult<Vec<u8>> {
     if input.len() < 16 {
@@ -23,12 +26,15 @@ pub fn decompress_rtf(input: &[u8]) -> PstResult<Vec<u8>> {
     let comp_type = u32::from_le_bytes(input[8..12].try_into().unwrap());
     // bytes 12..16 = CRC
 
-    let payload_end = (comp_size + 4).min(input.len());
+    let payload_end = comp_size.saturating_add(4).min(input.len());
+    if payload_end < 16 {
+        return Err(PstError::Corrupted("PR_RTF_COMPRESSED compSize < 12"));
+    }
     let payload = &input[16..payload_end];
 
     match comp_type {
         MAGIC_UNCOMPRESSED => {
-            let take = raw_size.min(payload.len());
+            let take = raw_size.min(payload.len()).min(MAX_RTF_DECOMPRESSED);
             Ok(payload[..take].to_vec())
         }
         MAGIC_COMPRESSED => {
@@ -49,6 +55,11 @@ pub fn decompress_rtf(input: &[u8]) -> PstResult<Vec<u8>> {
                         // Literal byte
                         let b = payload[pos];
                         pos += 1;
+                        if out.len() >= MAX_RTF_DECOMPRESSED {
+                            return Err(PstError::Corrupted(
+                                "PR_RTF_COMPRESSED exceeds maximum decompressed size",
+                            ));
+                        }
                         out.push(b);
                         dict[write_pos] = b;
                         write_pos = (write_pos + 1) & 0x0FFF;
@@ -65,6 +76,11 @@ pub fn decompress_rtf(input: &[u8]) -> PstResult<Vec<u8>> {
                         if offset == write_pos {
                             // End-of-stream marker
                             return Ok(out);
+                        }
+                        if out.len().saturating_add(length) > MAX_RTF_DECOMPRESSED {
+                            return Err(PstError::Corrupted(
+                                "PR_RTF_COMPRESSED exceeds maximum decompressed size",
+                            ));
                         }
                         for i in 0..length {
                             let b = dict[(offset + i) & 0x0FFF];

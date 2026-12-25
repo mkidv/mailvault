@@ -374,7 +374,10 @@ pub fn decode_mv_unicode(data: &[u8]) -> Vec<alloc::string::String> {
         return Vec::new();
     }
     let count = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
-    if data.len() < 4 + count * 4 {
+    let Some(header_bytes) = count.checked_mul(4).and_then(|n| n.checked_add(4)) else {
+        return Vec::new();
+    };
+    if data.len() < header_bytes {
         return Vec::new();
     }
     let mut offsets = Vec::with_capacity(count);
@@ -406,7 +409,10 @@ pub fn decode_mv_string8(data: &[u8]) -> Vec<alloc::string::String> {
         return Vec::new();
     }
     let count = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
-    if data.len() < 4 + count * 4 {
+    let Some(header_bytes) = count.checked_mul(4).and_then(|n| n.checked_add(4)) else {
+        return Vec::new();
+    };
+    if data.len() < header_bytes {
         return Vec::new();
     }
     let mut offsets = Vec::with_capacity(count);

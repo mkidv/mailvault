@@ -144,8 +144,9 @@ pub fn read_raw_block<R: RimRead + ?Sized>(
             u16::from_le_bytes(raw[trailer_off + 18..trailer_off + 20].try_into().unwrap())
                 as usize;
         if cb_inflated > payload.len() && payload.first() == Some(&0x78) {
-            payload = miniz_oxide::inflate::decompress_to_vec_zlib(&payload)
-                .map_err(|_| PstError::Corrupted("OST v36 zlib block decompression failed"))?;
+            payload =
+                miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&payload, 1024 * 1024)
+                    .map_err(|_| PstError::Corrupted("OST v36 zlib block decompression failed"))?;
         }
     }
 

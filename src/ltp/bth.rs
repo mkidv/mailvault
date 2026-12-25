@@ -46,15 +46,30 @@ impl BthHeader {
     }
 }
 
+/// Maximum BTH tree depth and visited nodes allowed when reading untrusted files.
+const MAX_BTH_LEVELS: u8 = 16;
+const MAX_BTH_VISITED_NODES: usize = 65_536;
+
 /// Reads all `(key, value)` entries from a BTH rooted at `bth_header_hid` inside `hn`.
 pub fn read_bth(hn: &HeapOnNode, bth_header_hid: u32) -> PstResult<Vec<(Vec<u8>, Vec<u8>)>> {
     let hdr_bytes = hn.get(bth_header_hid)?;
     let hdr = BthHeader::parse(hdr_bytes)?;
+    if hdr.b_idx_levels > MAX_BTH_LEVELS {
+        return Err(PstError::Corrupted("BTH depth exceeds maximum limit"));
+    }
     let mut out = Vec::new();
     if hdr.hid_root == 0 {
         return Ok(out);
     }
-    read_bth_level(hn, &hdr, hdr.hid_root, hdr.b_idx_levels, &mut out)?;
+    let mut visited = 0usize;
+    read_bth_level(
+        hn,
+        &hdr,
+        hdr.hid_root,
+        hdr.b_idx_levels,
+        &mut visited,
+        &mut out,
+    )?;
     Ok(out)
 }
 
@@ -63,8 +78,15 @@ fn read_bth_level(
     hdr: &BthHeader,
     hid: u32,
     level: u8,
+    visited: &mut usize,
     out: &mut Vec<(Vec<u8>, Vec<u8>)>,
 ) -> PstResult<()> {
+    *visited += 1;
+    if *visited > MAX_BTH_VISITED_NODES {
+        return Err(PstError::Corrupted(
+            "BTH node visit limit exceeded (cycle?)",
+        ));
+    }
     if !is_hid(hid) {
         return Err(PstError::Corrupted("BTH node HID is invalid"));
     }
@@ -87,7 +109,7 @@ fn read_bth_level(
         for chunk in raw.chunks_exact(rec_size) {
             let child_hid = u32::from_le_bytes(chunk[cb_key..cb_key + 4].try_into().unwrap());
             if child_hid != 0 {
-                read_bth_level(hn, hdr, child_hid, level - 1, out)?;
+                read_bth_level(hn, hdr, child_hid, level - 1, visited, out)?;
             }
         }
     }

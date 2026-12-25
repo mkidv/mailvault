@@ -742,7 +742,8 @@ fn read_data_tree_impl<R: RimRead + ?Sized>(
     }
 
     let (_c_level, lcb_total, child_bids) = parse_xblock_for(&raw, format)?;
-    let mut out = Vec::with_capacity(lcb_total as usize);
+    // Cap initial pre-allocation to avoid OOM on corrupted lcbTotal headers
+    let mut out = Vec::with_capacity((lcb_total as usize).min(1024 * 1024));
     for child_bid in child_bids {
         if child_bid == 0 {
             continue;

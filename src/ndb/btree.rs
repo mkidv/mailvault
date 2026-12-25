@@ -109,28 +109,35 @@ fn read_btpage<R: RimRead + ?Sized>(
         });
     }
 
-    let (c_ent, cb_ent, c_level) = if format.is_ost_2013() {
+    let (c_ent, cb_ent, c_level, entry_area_len) = if format.is_ost_2013() {
         // OST 2013 (v36, 4096-byte page):
         // entries: 0..4056, cEnt: u16 @ 4056, cEntMax: u16 @ 4058, cbEnt: u8 @ 4060, cLevel: u8 @ 4061
         let c_ent = u16::from_le_bytes(buf[4056..4058].try_into().unwrap()) as usize;
         let cb_ent = buf[4060] as usize;
         let c_level = buf[4061];
-        (c_ent, cb_ent, c_level)
+        (c_ent, cb_ent, c_level, 4056usize)
     } else if format.is_ansi() {
         // ANSI (v14/v15, 512-byte page):
         // entries: 0..496, cEnt: u8 @ 496, cEntMax: u8 @ 497, cbEnt: u8 @ 498, cLevel: u8 @ 499
         let c_ent = buf[496] as usize;
         let cb_ent = buf[498] as usize;
         let c_level = buf[499];
-        (c_ent, cb_ent, c_level)
+        (c_ent, cb_ent, c_level, 496usize)
     } else {
         // Unicode v23 (512-byte page):
         // entries: 0..488, cEnt: u8 @ 488, cEntMax: u8 @ 489, cbEnt: u8 @ 490, cLevel: u8 @ 491
         let c_ent = buf[488] as usize;
         let cb_ent = buf[490] as usize;
         let c_level = buf[491];
-        (c_ent, cb_ent, c_level)
+        (c_ent, cb_ent, c_level, 488usize)
     };
+
+    if c_ent
+        .checked_mul(cb_ent)
+        .is_none_or(|total| total > entry_area_len)
+    {
+        return Err(PstError::Corrupted("BTPAGE cEnt * cbEnt exceeds page area"));
+    }
 
     Ok((buf, c_ent, cb_ent, c_level))
 }

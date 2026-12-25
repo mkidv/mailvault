@@ -20,6 +20,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -27,6 +28,8 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Check no_std + alloc
         run: cargo check --no-default-features --features alloc
+      - name: Check wasm32-unknown-unknown (no_std + alloc)
+        run: cargo check --no-default-features --features alloc --target wasm32-unknown-unknown
       - name: Check std without cli
         run: cargo check --no-default-features --features std
       - name: Check rustdoc

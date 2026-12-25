@@ -5,6 +5,22 @@ All notable changes to **MailVault** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.1] - 2026-12-25
+
+### Fixed
+- **Parser Hardening & Anti-Panic / Anti-OOM Guards**:
+  - `decompress_rtf`: fixed slice panic when `comp_size < 12` (`payload_end < 16`), avoided integer overflow on `comp_size + 4`, and capped LZFu expansion at 64 MiB.
+  - `ndb::btree`: validated `c_ent * cb_ent <= entry_area_len` in `read_btpage` before indexing page slices.
+  - `ndb::store`: capped `XBLOCK` `Vec::with_capacity` pre-allocation at 1 MiB to prevent OOM on corrupted `lcbTotal` values.
+  - `ndb::block`: bounded OST v36 zlib decompression via `decompress_to_vec_zlib_with_limit` (1 MiB per block).
+  - `ltp::bth`: enforced `MAX_BTH_LEVELS = 16` and `MAX_BTH_VISITED_NODES = 65_536` against cyclic HID DoS.
+  - `ltp::pc`: used checked multiplication/addition in `decode_mv_unicode` / `decode_mv_string8`.
+  - `ltp::tc`: rejected malformed `row_size < 4` preventing out-of-bounds `dwRowID` reads.
+
+### Changed
+- **Zero-Copy Table Context Row Slicing (`ltp::tc`)**: Eliminated per-row `Vec<u8>` heap allocations when parsing large folder Contents Tables (`row_slices: Vec<&[u8]>`).
+- **CI & Robustness Tests**: Added `wasm32-unknown-unknown` (`no_std + alloc`) target verification in `ci.yml` and fuzz/truncation/bit-flip regression tests in `tests/integration.rs`.
+
 ## [0.8.0] - 2026-12-25
 
 ### Added

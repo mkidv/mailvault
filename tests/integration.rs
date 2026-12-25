@@ -1070,3 +1070,73 @@ fn test_ansi_pst_v14_read_and_check() {
     assert!(reader.format.is_ansi());
     assert_eq!(reader.read_node_data(0x4004).unwrap(), payload);
 }
+
+#[test]
+fn test_hardening_malformed_inputs_never_panic() {
+    // 1. RTF LZFu: comp_size = 0, u32::MAX, raw_size = u32::MAX, and decompression bomb
+    let mut bad_rtf = [0u8; 24];
+    bad_rtf[8..12].copy_from_slice(&0x7546_5A4Cu32.to_le_bytes()); // "LZFu"
+    assert!(decompress_rtf(&bad_rtf).is_err());
+
+    bad_rtf[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
+    bad_rtf[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+    let _ = decompress_rtf(&bad_rtf);
+
+    // 2. PT_MV_* overflow guard
+    let mv_overflow = [0xFFu8, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0];
+    assert!(mailvault::ltp::decode_mv_unicode(&mv_overflow).is_empty());
+    assert!(mailvault::ltp::decode_mv_string8(&mv_overflow).is_empty());
+
+    // 3. Truncated and mutated PSTs must never panic in MapiStore::open or PstChecker
+    let mut base_io = SparseRimIO::new(1024 * 1024);
+    {
+        let mut s = MapiStoreMut::create(&mut base_io, "Fuzz", CryptMethod::Permute).unwrap();
+        let inbox = s.inbox_nid.unwrap();
+        s.add_message(inbox, &MapiMessage::new("Hello").body_plain("World"))
+            .unwrap();
+        s.flush().unwrap();
+    }
+    let valid_bytes = read_all_bytes(&mut base_io);
+
+    for cut in [0usize, 1, 16, 64, 460, 512, 564, 4096, 16384] {
+        let len = cut.min(valid_bytes.len());
+        let slice = &valid_bytes[..len];
+        let mut r = SliceRimIO::new(slice);
+        let _ = PstChecker::new(&mut r).full_check();
+        let _ = MapiStore::open(SliceRimIO::new(slice));
+    }
+
+    // Bit-flip sweep across header, AMap, BBT/NBT, and block areas
+    let mut rng = 0x1234_5678_9ABC_DEF0u64;
+    for _ in 0..32 {
+        let mut mutated = valid_bytes.clone();
+        for _ in 0..8 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let idx = (rng as usize) % mutated.len();
+            mutated[idx] ^= ((rng >> 32) as u8).max(1);
+        }
+        let _ = PstChecker::new(SliceRimIO::new(&mutated)).full_check();
+        if let Ok(mut store) = MapiStore::open(SliceRimIO::new(&mutated))
+            && let Ok(folders) = store.walk_folders()
+        {
+            for (_, f) in folders {
+                if let Ok(nids) = store.list_message_nids(f.nid) {
+                    for nid in nids {
+                        let _ = store.read_message_lazy(nid);
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Malformed EML / MBOX inputs never panic
+    for raw in [
+        &b""[..],
+        b"\xFF\xFE\x00\x01\x02",
+        b"From: a@b\r\nContent-Type: multipart/mixed; boundary=\"\"\r\n\r\n----\r\n",
+        b"Subject: =?UTF-8?B?!!!invalid!!!?=\r\n\r\nbody",
+    ] {
+        let _ = EmlChecker::new(raw).full_check();
+        let _ = parse_eml(raw);
+    }
+}

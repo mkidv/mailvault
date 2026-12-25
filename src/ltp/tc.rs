@@ -178,33 +178,32 @@ impl TableContext {
             }
         }
 
-        if hnid_rows == 0 || row_size == 0 {
+        if hnid_rows == 0 || row_size < 4 {
             return Ok(Self {
                 columns,
                 rows: Vec::new(),
             });
         }
 
-        // Extract raw row slices respecting block boundaries for subnode row matrices
-        let row_chunks: Vec<Vec<u8>> = if is_hid(hnid_rows) {
+        // Borrow row slices directly from HN or subnode blocks (zero per-row Vec allocation)
+        let owned_blocks: Vec<Vec<u8>>;
+        let row_slices: Vec<&[u8]> = if is_hid(hnid_rows) {
             let raw = hn.get(hnid_rows)?;
-            raw.chunks_exact(row_size).map(|c| c.to_vec()).collect()
+            raw.chunks_exact(row_size).collect()
         } else if let Some(sl) = subnodes.get(&hnid_rows) {
-            let matrix_blocks = read_blocks(sl.bid_data)?;
-            let mut rows_raw = Vec::new();
-            for blk in matrix_blocks {
-                let n = blk.len() / row_size;
-                for i in 0..n {
-                    rows_raw.push(blk[i * row_size..(i + 1) * row_size].to_vec());
-                }
+            owned_blocks = read_blocks(sl.bid_data)?;
+            let total_rows: usize = owned_blocks.iter().map(|b| b.len() / row_size).sum();
+            let mut slices = Vec::with_capacity(total_rows);
+            for blk in &owned_blocks {
+                slices.extend(blk.chunks_exact(row_size));
             }
-            rows_raw
+            slices
         } else {
             Vec::new()
         };
 
-        let mut rows = Vec::with_capacity(row_chunks.len());
-        for (row_idx, row_buf) in row_chunks.iter().enumerate() {
+        let mut rows = Vec::with_capacity(row_slices.len());
+        for (row_idx, &row_buf) in row_slices.iter().enumerate() {
             // If RowIndex BTH exists and doesn't contain this row_idx, skip unused tail slots
             if !index_to_id.is_empty() && !index_to_id.contains_key(&row_idx) {
                 continue;
