@@ -138,8 +138,12 @@ pub enum Command {
         src: PathBuf,
         #[arg(short = 'o', long)]
         out_dir: PathBuf,
-        #[arg(long, default_value = "part")]
-        prefix: String,
+        /// Filename prefix for output parts (defaults to the source archive stem)
+        #[arg(long)]
+        prefix: Option<String>,
+        /// Allow overwriting existing output part files
+        #[arg(long)]
+        overwrite: bool,
         /// Max size per part (e.g. 500M, 2G)
         #[arg(long)]
         by_size: Option<String>,

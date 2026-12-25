@@ -5,6 +5,16 @@ All notable changes to **MailVault** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.2] - 2026-12-25
+
+### Changed
+- **Smart & Safe `split` Output Naming (`SplitJob`, CLI)**:
+  - `mailvault split` now defaults `--prefix` to the sanitized source archive stem (producing e.g. `Archives_2024.pst`, `Archives_part_001.pst`, `Archives_Inbox.pst` instead of `part_part_001.pst`).
+  - `SplitJob::run_to_dir` now stages every part via `StagedFile` and refuses to overwrite existing part files unless `.overwrite(true)` / `--overwrite` is explicitly set.
+- **Documentation & CI**:
+  - Refreshed `README.md` with dynamic badges, per-command CLI examples, transparent Support Matrix, and version-independent Cargo install/add commands (`cargo install mailvault`, `cargo add mailvault`).
+  - Added `actions-rust-lang/audit` security check to `.github/workflows/ci.yml`.
+
 ## [0.7.1] - 2026-12-23
 
 ### Fixed

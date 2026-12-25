@@ -17,7 +17,8 @@ use crate::ui::table::print_split_table;
 pub fn run(
     src: &Path,
     out_dir: &Path,
-    prefix: &str,
+    prefix: Option<&str>,
+    overwrite: bool,
     by_size: Option<String>,
     by_year: bool,
     by_folder: bool,
@@ -27,6 +28,15 @@ pub fn run(
 ) -> MailResult<bool> {
     let t0 = Instant::now();
     print_banner(quiet);
+
+    let effective_prefix = match prefix {
+        Some(p) => p.to_string(),
+        None => src
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(fs_io::sanitize_path_segment)
+            .unwrap_or_else(|| String::from("archive")),
+    };
 
     let strategy = if let Some(sz_str) = by_size {
         let bytes = parse_human_size(&sz_str)
@@ -55,12 +65,13 @@ pub fn run(
     let mut src_io = fs_io::open_readonly(src)?;
     let stats = SplitJob::new(&mut src_io, strategy)
         .filter(filter.to_filter())
-        .run_to_dir(out_dir, prefix)?;
+        .overwrite(overwrite)
+        .run_to_dir(out_dir, &effective_prefix)?;
     spinner.finish_and_clear();
 
     if !quiet {
         println!();
-        print_split_table(prefix, &stats, t0.elapsed());
+        print_split_table(&effective_prefix, &stats, t0.elapsed());
     }
     Ok(true)
 }

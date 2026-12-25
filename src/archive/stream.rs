@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! O(1)-RAM streaming archive, merge, compact, deduplicate, and EML helpers.
+//! Bounded-memory streaming archive, merge, compact, deduplicate, and EML helpers.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
@@ -129,7 +129,7 @@ pub fn ost_to_pst<R: RimRead + ?Sized, IO: RimIO + ?Sized>(
 }
 
 /// Archives messages from a source `.ost` or `.pst` (`src_io`) into a target Unicode v23 `.pst` (`dst_io`),
-/// invoking `on_progress` after each folder and using O(1)-RAM streaming writes + cross-run deduplication.
+/// invoking `on_progress` after each folder and using bounded-memory streaming writes + cross-run deduplication.
 pub fn ost_to_pst_with_progress<
     R: RimRead + ?Sized,
     IO: RimIO + ?Sized,
@@ -191,7 +191,7 @@ pub fn ost_to_pst_with_progress<
 }
 
 /// Merges multiple `.pst` / `.ost` archives into a single target Unicode v23 `.pst` (`dst_io`)
-/// in one session with cross-source deduplication and O(1)-RAM streaming.
+/// in one session with cross-source deduplication and bounded-memory streaming.
 pub fn merge_psts<IO: RimIO + ?Sized>(
     sources: &mut [&mut dyn RimRead],
     dst_io: &mut IO,

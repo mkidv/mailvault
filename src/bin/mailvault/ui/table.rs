@@ -65,7 +65,11 @@ pub fn print_split_table(prefix: &str, stats: &SplitStats, elapsed: Duration) {
     println!("  {}", "─".repeat(78).dimmed());
 
     for (i, p) in stats.parts.iter().enumerate() {
-        let fname = format!("{prefix}_{}.pst", p.label);
+        let fname = if prefix.is_empty() {
+            format!("{}.pst", p.label)
+        } else {
+            format!("{prefix}_{}.pst", p.label)
+        };
         println!(
             "  {:<4} | {:<28} | {:>10} | {:>12} | {:>12}",
             i + 1,

@@ -166,6 +166,7 @@ pub struct SplitJob<'a, R: RimRead + ?Sized> {
     filter: MailFilter,
     display_name: String,
     crypt: CryptMethod,
+    overwrite: bool,
 }
 
 impl<'a, R: RimRead + ?Sized> SplitJob<'a, R> {
@@ -176,6 +177,7 @@ impl<'a, R: RimRead + ?Sized> SplitJob<'a, R> {
             filter: MailFilter::new(),
             display_name: String::from("Split Archive"),
             crypt: CryptMethod::Permute,
+            overwrite: false,
         }
     }
 
@@ -191,6 +193,12 @@ impl<'a, R: RimRead + ?Sized> SplitJob<'a, R> {
 
     pub fn crypt(mut self, crypt: CryptMethod) -> Self {
         self.crypt = crypt;
+        self
+    }
+
+    /// Allow overwriting existing part files in [`Self::run_to_dir`] (default: `false`).
+    pub fn overwrite(mut self, enabled: bool) -> Self {
+        self.overwrite = enabled;
         self
     }
 
@@ -217,11 +225,30 @@ impl<'a, R: RimRead + ?Sized> SplitJob<'a, R> {
     ) -> MailResult<SplitStats> {
         let dir = out_dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
-        let pfx = String::from(prefix);
-        self.run_with_factory(move |label| {
-            let file_name = alloc::format!("{pfx}_{label}.pst");
-            crate::io_ext::fs_io::create_rw(dir.join(file_name))
-        })
+        let clean_pfx = prefix.trim().trim_end_matches('_');
+        let pfx = if clean_pfx.is_empty() {
+            String::new()
+        } else {
+            crate::io_ext::fs_io::sanitize_path_segment(clean_pfx)
+        };
+        let overwrite = self.overwrite;
+        let mut staged_parts: Vec<crate::io_ext::fs_io::StagedFile> = Vec::new();
+        let stats = self.run_with_factory(|label| {
+            let clean_label = crate::io_ext::fs_io::sanitize_path_segment(label);
+            let file_name = if pfx.is_empty() {
+                alloc::format!("{clean_label}.pst")
+            } else {
+                alloc::format!("{pfx}_{clean_label}.pst")
+            };
+            let (staged, io) =
+                crate::io_ext::fs_io::StagedFile::create(dir.join(file_name), overwrite)?;
+            staged_parts.push(staged);
+            Ok(io)
+        })?;
+        for staged in staged_parts {
+            staged.commit()?;
+        }
+        Ok(stats)
     }
 }
 

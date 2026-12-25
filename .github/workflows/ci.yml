@@ -33,6 +33,10 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --no-deps
+      - name: Security Audit
+        uses: actions-rust-lang/audit@v1
+        with:
+          denyWarnings: false
 
   test:
     name: Test (${{ matrix.os }})

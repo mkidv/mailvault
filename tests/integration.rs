@@ -191,7 +191,7 @@ fn test_fluent_jobs_rich_filter_merge_split_and_resilience() {
     assert_eq!(fstats.messages_copied, 1);
     assert_checker_clean(&mut filtered);
 
-    // 3. SplitJob::run_to_dir (ByYear -> 2021 + 2024)
+    // 3. SplitJob::run_to_dir (ByYear -> 2021 + 2024) + non-overwrite & overwrite guards
     let dir = tempfile::tempdir().unwrap();
     let split = SplitJob::new(&mut merged, SplitStrategy::by_year())
         .run_to_dir(dir.path(), "archive")
@@ -203,6 +203,18 @@ fn test_fluent_jobs_rich_filter_merge_split_and_resilience() {
         let mut io = fs_io::open_readonly(&path).unwrap();
         assert_checker_clean(&mut io);
     }
+    // Second run without overwrite must fail without clobbering existing parts
+    assert!(
+        SplitJob::new(&mut merged, SplitStrategy::by_year())
+            .run_to_dir(dir.path(), "archive")
+            .is_err()
+    );
+    // Explicit overwrite succeeds cleanly
+    let split_ow = SplitJob::new(&mut merged, SplitStrategy::by_year())
+        .overwrite(true)
+        .run_to_dir(dir.path(), "archive")
+        .unwrap();
+    assert_eq!(split_ow.parts_created(), 2);
 
     // 4. Extract attachments
     let att_dir = dir.path().join("atts");
