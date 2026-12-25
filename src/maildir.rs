@@ -23,6 +23,7 @@ pub fn pst_to_maildir<R: RimRead + ?Sized>(
     let base = out_dir.as_ref();
     fs::create_dir_all(base)?;
     let mut reader = MapiStore::open(src_io)?;
+    reader.set_read_mode(filter.read_mode);
     let mut stats = ArchiveStats::default();
     let mut seq = 0u64;
 

@@ -10,8 +10,8 @@ use crate::error::{PstError, PstResult};
 use crate::ndb::amap::{AMAP_PAGE_SIZE, AMapManager};
 use crate::ndb::block::{
     MAX_BLOCK_PAYLOAD, SlEntry, SubnodeBlock, block_disk_size, is_internal_bid, normalize_bid,
-    parse_subnode_block, parse_xblock, read_raw_block, serialize_siblock, serialize_slblock,
-    serialize_xblock, write_raw_block,
+    parse_subnode_block, parse_subnode_block_for, parse_xblock, parse_xblock_for, read_raw_block,
+    serialize_siblock, serialize_slblock, serialize_xblock, write_raw_block,
 };
 use crate::ndb::btree::{
     BbtEntry, NbtEntry, PTYPE_BBT, PTYPE_NBT, collect_btree_page_offsets, load_bbt, load_nbt,
@@ -25,22 +25,24 @@ const MAX_XBLOCK_ENTRIES: usize = (MAX_BLOCK_PAYLOAD - 8) / 8;
 /// Maximum entries in a single `SLBLOCK` (`(8176 - 8) / 24 = 340`).
 const MAX_SLBLOCK_ENTRIES: usize = (MAX_BLOCK_PAYLOAD - 8) / 24;
 
-/// Read-only NDB store (supports Unicode v23 PST/OST and v36 OST 2013+).
-pub struct NdbReader<'a, R: RimRead + ?Sized> {
-    io: &'a mut R,
+/// Read-only NDB store (supports Unicode v23 PST/OST, ANSI v14/v15 PST, and v36 OST 2013+).
+///
+/// Accepts either an owned `RimRead` (e.g. `ReadOnlyFileRimIO`) or a mutable borrow (`&mut R`).
+pub struct NdbReader<R: RimRead> {
+    io: R,
     pub header: PstHeader,
     pub format: PstFormat,
     pub bbt: BTreeMap<u64, BbtEntry>,
     pub nbt: BTreeMap<u32, NbtEntry>,
 }
 
-impl<'a, R: RimRead + ?Sized> NdbReader<'a, R> {
+impl<R: RimRead> NdbReader<R> {
     /// Opens an existing `.pst` or `.ost` file for reading.
-    pub fn open(io: &'a mut R) -> PstResult<Self> {
-        let header = PstHeader::read_from(io)?;
+    pub fn open(mut io: R) -> PstResult<Self> {
+        let header = PstHeader::read_from(&mut io)?;
         let format = header.format()?;
-        let bbt = load_bbt(io, header.root.bref_bbt, format)?;
-        let nbt = load_nbt(io, header.root.bref_nbt, format)?;
+        let bbt = load_bbt(&mut io, header.root.bref_bbt, format)?;
+        let nbt = load_nbt(&mut io, header.root.bref_nbt, format)?;
         Ok(Self {
             io,
             header,
@@ -48,6 +50,21 @@ impl<'a, R: RimRead + ?Sized> NdbReader<'a, R> {
             bbt,
             nbt,
         })
+    }
+
+    /// Consumes this reader and returns the underlying `RimRead` storage.
+    pub fn into_inner(self) -> R {
+        self.io
+    }
+
+    /// Returns a shared reference to the underlying `RimRead` storage.
+    pub fn io(&self) -> &R {
+        &self.io
+    }
+
+    /// Returns a mutable reference to the underlying `RimRead` storage.
+    pub fn io_mut(&mut self) -> &mut R {
+        &mut self.io
     }
 
     /// Returns the NBT entry for `nid`, if present.
@@ -62,7 +79,7 @@ impl<'a, R: RimRead + ?Sized> NdbReader<'a, R> {
             return Ok(Vec::new());
         }
         read_data_tree_impl(
-            self.io,
+            &mut self.io,
             &self.bbt,
             self.header.b_crypt_method,
             self.format,
@@ -79,7 +96,7 @@ impl<'a, R: RimRead + ?Sized> NdbReader<'a, R> {
             return Ok(out);
         }
         read_data_blocks_impl(
-            self.io,
+            &mut self.io,
             &self.bbt,
             self.header.b_crypt_method,
             self.format,
@@ -103,7 +120,7 @@ impl<'a, R: RimRead + ?Sized> NdbReader<'a, R> {
             return Ok(map);
         }
         read_subnodes_impl(
-            self.io,
+            &mut self.io,
             &self.bbt,
             self.header.b_crypt_method,
             self.format,
@@ -120,7 +137,7 @@ impl<'a, R: RimRead + ?Sized> NdbReader<'a, R> {
         self.read_subnodes(entry.bid_sub)
     }
 
-    /// Opens an O(1)-RAM streaming [`crate::io_ext::PstBlockRimRead`] over the NDB block tree rooted at `bid`.
+    /// Opens a bounded-memory streaming [`crate::io_ext::PstBlockRimRead`] over the NDB block tree rooted at `bid`.
     /// Only one leaf block is decoded at a time on demand.
     pub fn open_data_stream(
         &mut self,
@@ -130,7 +147,7 @@ impl<'a, R: RimRead + ?Sized> NdbReader<'a, R> {
         let mut cursor = 0u64;
         if bid != 0 {
             collect_stream_leaves(
-                self.io,
+                &mut self.io,
                 &self.bbt,
                 self.header.b_crypt_method,
                 self.format,
@@ -141,7 +158,7 @@ impl<'a, R: RimRead + ?Sized> NdbReader<'a, R> {
             )?;
         }
         Ok(crate::io_ext::PstBlockRimRead::from_parts(
-            self.io,
+            &mut self.io,
             self.header.b_crypt_method,
             self.format,
             leaves,
@@ -173,7 +190,7 @@ fn collect_stream_leaves<R: RimRead + ?Sized>(
         return Ok(());
     }
     let raw = read_raw_block(io, bbt_entry.bref.ib, bbt_entry.cb, bid, crypt, format)?;
-    let (_lvl, _tot, children) = parse_xblock(&raw)?;
+    let (_lvl, _tot, children) = parse_xblock_for(&raw, format)?;
     for cbid in children {
         if cbid != 0 {
             collect_stream_leaves(io, bbt, crypt, format, cbid, out, cursor, depth + 1)?;
@@ -724,7 +741,7 @@ fn read_data_tree_impl<R: RimRead + ?Sized>(
         return Ok(raw);
     }
 
-    let (_c_level, lcb_total, child_bids) = parse_xblock(&raw)?;
+    let (_c_level, lcb_total, child_bids) = parse_xblock_for(&raw, format)?;
     let mut out = Vec::with_capacity(lcb_total as usize);
     for child_bid in child_bids {
         if child_bid == 0 {
@@ -757,7 +774,7 @@ fn read_data_blocks_impl<R: RimRead + ?Sized>(
         return Ok(());
     }
 
-    let (_c_level, _lcb_total, child_bids) = parse_xblock(&raw)?;
+    let (_c_level, _lcb_total, child_bids) = parse_xblock_for(&raw, format)?;
     for child_bid in child_bids {
         if child_bid == 0 {
             continue;
@@ -785,7 +802,7 @@ fn read_subnodes_impl<R: RimRead + ?Sized>(
         .ok_or(PstError::NotFound("subnode BID in BBT"))?;
     let raw = read_raw_block(io, bbt_entry.bref.ib, bbt_entry.cb, bid, crypt, format)?;
 
-    match parse_subnode_block(&raw)? {
+    match parse_subnode_block_for(&raw, format)? {
         SubnodeBlock::Leaf(entries) => {
             for e in entries {
                 out.insert(e.nid, e);

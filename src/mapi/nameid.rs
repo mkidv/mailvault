@@ -312,3 +312,30 @@ pub fn remap_message_props(msg: &mut MapiMessage, remap: &BTreeMap<u16, u16>) {
         }
     }
 }
+
+/// Remaps all Named Property IDs (`>= 0x8000`) inside a [`crate::mapi::MapiMessageLazy`] and any
+/// nested embedded messages according to `remap`.
+pub fn remap_lazy_message_props(
+    msg: &mut crate::mapi::MapiMessageLazy,
+    remap: &BTreeMap<u16, u16>,
+) {
+    if remap.is_empty() {
+        return;
+    }
+    if !msg.extra_props.is_empty() {
+        let old = core::mem::take(&mut msg.extra_props);
+        for (pid, val) in old {
+            let new_pid = if pid >= 0x8000 {
+                remap.get(&pid).copied().unwrap_or(pid)
+            } else {
+                pid
+            };
+            msg.extra_props.insert(new_pid, val);
+        }
+    }
+    for att in &mut msg.attachments {
+        if let crate::mapi::AttachmentDataRef::Embedded(emb) = &mut att.data {
+            remap_message_props(emb, remap);
+        }
+    }
+}

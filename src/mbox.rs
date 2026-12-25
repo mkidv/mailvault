@@ -147,6 +147,7 @@ pub fn pst_to_mbox<R: RimRead + ?Sized, W: std::io::Write>(
     filter: &MailFilter,
 ) -> MailResult<ArchiveStats> {
     let mut reader = MapiStore::open(src_io)?;
+    reader.set_read_mode(filter.read_mode);
     let mut stats = ArchiveStats::default();
     let mut seen_keys = alloc::collections::BTreeSet::new();
 

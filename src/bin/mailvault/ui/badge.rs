@@ -9,6 +9,7 @@ use mailvault::prelude::{CheckSeverity, CryptMethod};
 /// Styled badge for a PST/OST binary format.
 pub fn pst_format_badge(fmt: PstFormat) -> ColoredString {
     match fmt {
+        PstFormat::Ansi14 => "PST ANSI".yellow().bold(),
         PstFormat::Unicode23 => "PST v23".green().bold(),
         PstFormat::Ost2013 => "OST v36".cyan().bold(),
     }

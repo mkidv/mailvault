@@ -12,9 +12,10 @@ use crate::ltp::{
     TableContext, TcRow, encode_utf16le,
 };
 use crate::mapi::props::*;
+use crate::mapi::reader::{AttachmentDataRef, AttachmentStreamRef, MapiMessageLazy, MapiStore};
 use crate::mapi::types::{MapiAttachment, MapiMessage, MapiRecipient, RecipientType};
 use crate::ndb::{NbtEntry, SlEntry};
-use rimio::RimIO;
+use rimio::{RimIO, RimRead};
 
 use super::columns::{attachment_table_columns, contents_table_columns, recipient_table_columns};
 use super::{MapiStoreMut, generate_unique_key16};
@@ -78,7 +79,7 @@ impl<IO: RimIO + ?Sized> MapiStoreMut<'_, IO> {
     }
 
     /// Writes a single message node immediately to NDB storage and returns `(msg_nid, row, is_unread)`
-    /// without rewriting the folder's Contents Table yet (O(1)-RAM streaming ingestion).
+    /// without rewriting the folder's Contents Table yet.
     pub fn add_message_deferred(
         &mut self,
         folder_nid: u32,
@@ -86,6 +87,228 @@ impl<IO: RimIO + ?Sized> MapiStoreMut<'_, IO> {
     ) -> PstResult<(u32, TcRow, bool)> {
         let msg_nid = self.ndb.alloc_nid(NID_TYPE_NORMAL_MESSAGE);
         let (bid_data, bid_sub, row, is_unread) = self.build_message_node(msg_nid, msg, 0)?;
+        self.ndb.put_node_raw(NbtEntry {
+            nid: msg_nid,
+            bid_data,
+            bid_sub,
+            nid_parent: folder_nid,
+        });
+        Ok((msg_nid, row, is_unread))
+    }
+
+    /// Streams a [`MapiMessageLazy`] into NDB storage without materializing large subnode-backed
+    /// attachments (`StreamBid`) in RAM — leaf blocks are copied directly via `PstBlockRimRead`
+    /// into `NdbStore::write_data_tree_from_reader`.
+    pub fn add_message_lazy_deferred<R: RimRead>(
+        &mut self,
+        folder_nid: u32,
+        msg: &MapiMessageLazy,
+        src_store: &mut MapiStore<R>,
+    ) -> PstResult<(u32, TcRow, bool)> {
+        let msg_nid = self.ndb.alloc_nid(NID_TYPE_NORMAL_MESSAGE);
+        let has_attach = !msg.attachments.is_empty();
+        let mut flags = msg.message_flags;
+        if has_attach {
+            flags |= MSGFLAG_HASATTACH;
+        }
+        let msg_size = msg.estimated_size();
+        let delivery_ft = unix_secs_to_filetime(
+            msg.delivery_time
+                .or(msg.submit_time)
+                .unwrap_or(1_700_000_000),
+        );
+        let submit_ft = unix_secs_to_filetime(
+            msg.submit_time
+                .or(msg.delivery_time)
+                .unwrap_or(1_700_000_000),
+        );
+
+        let mut pc = PropertyContext::new();
+        for (&pid, raw) in &msg.extra_props {
+            pc.set(pid, raw.prop_type, raw.data.clone());
+        }
+        pc.set(
+            PR_MESSAGE_CLASS,
+            PT_UNICODE,
+            encode_utf16le(&msg.message_class),
+        );
+        pc.set(PR_SUBJECT, PT_UNICODE, encode_utf16le(&msg.subject));
+        pc.set(
+            PR_NORMALIZED_SUBJECT,
+            PT_UNICODE,
+            encode_utf16le(&msg.subject),
+        );
+        pc.set(
+            PR_CONVERSATION_TOPIC,
+            PT_UNICODE,
+            encode_utf16le(&msg.subject),
+        );
+        pc.set(
+            PR_IMPORTANCE,
+            PT_LONG,
+            msg.importance.to_le_bytes().to_vec(),
+        );
+        pc.set(
+            PR_SENSITIVITY,
+            PT_LONG,
+            msg.sensitivity.to_le_bytes().to_vec(),
+        );
+        pc.set(PR_MESSAGE_FLAGS, PT_LONG, flags.to_le_bytes().to_vec());
+        pc.set(PR_MESSAGE_SIZE, PT_LONG, msg_size.to_le_bytes().to_vec());
+        pc.set(PR_MESSAGE_STATUS, PT_LONG, 0u32.to_le_bytes().to_vec());
+        pc.set(
+            PR_SEARCH_KEY,
+            PT_BINARY,
+            generate_unique_key16(&msg.subject).to_vec(),
+        );
+        pc.set(PR_HASATTACH, PT_BOOLEAN, vec![u8::from(has_attach)]);
+        pc.set(
+            PR_CLIENT_SUBMIT_TIME,
+            PT_SYSTIME,
+            submit_ft.to_le_bytes().to_vec(),
+        );
+        pc.set(
+            PR_MESSAGE_DELIVERY_TIME,
+            PT_SYSTIME,
+            delivery_ft.to_le_bytes().to_vec(),
+        );
+        pc.set(
+            PR_CREATION_TIME,
+            PT_SYSTIME,
+            delivery_ft.to_le_bytes().to_vec(),
+        );
+        pc.set(
+            PR_LAST_MODIFICATION_TIME,
+            PT_SYSTIME,
+            delivery_ft.to_le_bytes().to_vec(),
+        );
+        pc.set(PR_INTERNET_CPID, PT_LONG, 65001u32.to_le_bytes().to_vec());
+
+        if let Some(name) = &msg.sender_name {
+            pc.set(PR_SENDER_NAME, PT_UNICODE, encode_utf16le(name));
+            pc.set(PR_SENT_REPRESENTING_NAME, PT_UNICODE, encode_utf16le(name));
+        }
+        if let Some(email) = &msg.sender_email {
+            pc.set(PR_SENDER_EMAIL_ADDRESS, PT_UNICODE, encode_utf16le(email));
+            pc.set(
+                PR_SENT_REPRESENTING_EMAIL_ADDRESS,
+                PT_UNICODE,
+                encode_utf16le(email),
+            );
+            pc.set(PR_SENDER_ADDRTYPE, PT_UNICODE, encode_utf16le("SMTP"));
+            pc.set(
+                PR_SENT_REPRESENTING_ADDRTYPE,
+                PT_UNICODE,
+                encode_utf16le("SMTP"),
+            );
+        }
+
+        let display_to: alloc::string::String = msg
+            .recipients
+            .iter()
+            .filter(|r| r.recipient_type == RecipientType::To)
+            .map(|r| {
+                if !r.display_name.is_empty() {
+                    r.display_name.as_str()
+                } else {
+                    r.email_address.as_str()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        let display_cc: alloc::string::String = msg
+            .recipients
+            .iter()
+            .filter(|r| r.recipient_type == RecipientType::Cc)
+            .map(|r| {
+                if !r.display_name.is_empty() {
+                    r.display_name.as_str()
+                } else {
+                    r.email_address.as_str()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        pc.set(PR_DISPLAY_TO, PT_UNICODE, encode_utf16le(&display_to));
+        pc.set(PR_DISPLAY_CC, PT_UNICODE, encode_utf16le(&display_cc));
+        pc.set(PR_DISPLAY_BCC, PT_UNICODE, Vec::new());
+
+        if let Some(plain) = &msg.body_plain {
+            pc.set(PR_BODY, PT_UNICODE, encode_utf16le(plain));
+        }
+        if let Some(html) = &msg.body_html {
+            pc.set(PR_BODY_HTML, PT_BINARY, html.as_bytes().to_vec());
+        }
+        if let Some(rtf) = &msg.rtf_compressed {
+            pc.set(PR_RTF_COMPRESSED, PT_BINARY, rtf.clone());
+        }
+        if let Some(mid) = &msg.internet_message_id {
+            pc.set(PR_INTERNET_MESSAGE_ID, PT_UNICODE, encode_utf16le(mid));
+        }
+        if let Some(irt) = &msg.in_reply_to {
+            pc.set(PR_IN_REPLY_TO_ID, PT_UNICODE, encode_utf16le(irt));
+        }
+        if let Some(hdrs) = &msg.transport_headers {
+            pc.set(
+                PR_TRANSPORT_MESSAGE_HEADERS,
+                PT_UNICODE,
+                encode_utf16le(hdrs),
+            );
+        }
+
+        let mut msg_subnodes = BTreeMap::new();
+        if !msg.recipients.is_empty() {
+            let recip_sl = self.write_recipient_table(&msg.recipients)?;
+            msg_subnodes.insert(NID_RECIPIENT_TABLE, recip_sl);
+        }
+        if !msg.attachments.is_empty() {
+            self.write_lazy_attachments(&msg.attachments, src_store, &mut msg_subnodes)?;
+        }
+
+        let blocks = pc.write_to_store(&mut self.ndb, &mut msg_subnodes)?;
+        let bid_data = self.ndb.write_data_blocks(&blocks)?;
+        let bid_sub = self.ndb.write_subnodes(&msg_subnodes)?;
+
+        let mut row = TcRow::new(msg_nid);
+        row.set(PR_LTP_ROW_ID, PT_LONG, msg_nid.to_le_bytes().to_vec());
+        row.set(PR_LTP_ROW_VER, PT_LONG, 1u32.to_le_bytes().to_vec());
+        row.set(
+            PR_MESSAGE_CLASS,
+            PT_UNICODE,
+            encode_utf16le(&msg.message_class),
+        );
+        row.set(PR_SUBJECT, PT_UNICODE, encode_utf16le(&msg.subject));
+        row.set(
+            PR_IMPORTANCE,
+            PT_LONG,
+            msg.importance.to_le_bytes().to_vec(),
+        );
+        row.set(
+            PR_SENSITIVITY,
+            PT_LONG,
+            msg.sensitivity.to_le_bytes().to_vec(),
+        );
+        row.set(PR_MESSAGE_FLAGS, PT_LONG, flags.to_le_bytes().to_vec());
+        row.set(PR_MESSAGE_SIZE, PT_LONG, msg_size.to_le_bytes().to_vec());
+        row.set(PR_HASATTACH, PT_BOOLEAN, vec![u8::from(has_attach)]);
+        row.set(
+            PR_CLIENT_SUBMIT_TIME,
+            PT_SYSTIME,
+            submit_ft.to_le_bytes().to_vec(),
+        );
+        row.set(
+            PR_MESSAGE_DELIVERY_TIME,
+            PT_SYSTIME,
+            delivery_ft.to_le_bytes().to_vec(),
+        );
+        if let Some(name) = &msg.sender_name {
+            row.set(PR_SENDER_NAME, PT_UNICODE, encode_utf16le(name));
+            row.set(PR_SENT_REPRESENTING_NAME, PT_UNICODE, encode_utf16le(name));
+        }
+        row.set(PR_DISPLAY_TO, PT_UNICODE, encode_utf16le(&display_to));
+        row.set(PR_DISPLAY_CC, PT_UNICODE, encode_utf16le(&display_cc));
+
+        let is_unread = (flags & MSGFLAG_READ) == 0;
         self.ndb.put_node_raw(NbtEntry {
             nid: msg_nid,
             bid_data,
@@ -455,6 +678,159 @@ impl<IO: RimIO + ?Sized> MapiStoreMut<'_, IO> {
             pc.set(PR_ATTACH_SIZE, PT_LONG, props_sum.to_le_bytes().to_vec());
 
             let blocks = pc.write_to_store(&mut self.ndb, &mut att_subnodes)?;
+            let bid_data = self.ndb.write_data_blocks(&blocks)?;
+            let bid_sub = self.ndb.write_subnodes(&att_subnodes)?;
+            msg_subnodes.insert(
+                att_nid,
+                SlEntry {
+                    nid: att_nid,
+                    bid_data,
+                    bid_sub,
+                },
+            );
+
+            let mut row = TcRow::new(att_nid);
+            row.set(PR_LTP_ROW_ID, PT_LONG, att_nid.to_le_bytes().to_vec());
+            row.set(PR_LTP_ROW_VER, PT_LONG, 1u32.to_le_bytes().to_vec());
+            row.set(PR_ATTACH_SIZE, PT_LONG, props_sum.to_le_bytes().to_vec());
+            row.set(PR_ATTACH_NUM, PT_LONG, att_num.to_le_bytes().to_vec());
+            row.set(
+                PR_ATTACH_FILENAME,
+                PT_UNICODE,
+                encode_utf16le(&att.filename),
+            );
+            row.set(PR_ATTACH_METHOD, PT_LONG, method.to_le_bytes().to_vec());
+            row.set(
+                PR_ATTACH_LONG_FILENAME,
+                PT_UNICODE,
+                encode_utf16le(&att.filename),
+            );
+            row.set(
+                PR_RENDERING_POSITION,
+                PT_LONG,
+                0xFFFF_FFFFu32.to_le_bytes().to_vec(),
+            );
+            row.set(
+                PR_ATTACH_MIME_TAG,
+                PT_UNICODE,
+                encode_utf16le(&att.mime_type),
+            );
+            att_tc.rows.push(row);
+        }
+
+        let mut tc_subnodes = BTreeMap::new();
+        let tc_blocks = att_tc.write_to_store(&mut self.ndb, &mut tc_subnodes)?;
+        let tc_bid_data = self.ndb.write_data_blocks(&tc_blocks)?;
+        let tc_bid_sub = self.ndb.write_subnodes(&tc_subnodes)?;
+        msg_subnodes.insert(
+            NID_ATTACHMENT_TABLE,
+            SlEntry {
+                nid: NID_ATTACHMENT_TABLE,
+                bid_data: tc_bid_data,
+                bid_sub: tc_bid_sub,
+            },
+        );
+        Ok(())
+    }
+
+    fn write_lazy_attachments<R: RimRead>(
+        &mut self,
+        attachments: &[AttachmentStreamRef],
+        src_store: &mut MapiStore<R>,
+        msg_subnodes: &mut BTreeMap<u32, SlEntry>,
+    ) -> PstResult<()> {
+        let mut att_tc = TableContext::new(attachment_table_columns());
+
+        for (idx, att) in attachments.iter().enumerate() {
+            let att_nid = (((idx as u32) + 0x400) << 5) | (NID_TYPE_ATTACHMENT as u32);
+            self.ndb.record_nid_high_water(att_nid);
+            let att_num = idx as u32;
+            let mut att_subnodes = BTreeMap::new();
+            let mut external_props: Vec<(u16, u16, u64)> = Vec::new();
+
+            let (method, extra_size) = match &att.data {
+                AttachmentDataRef::Embedded(emb) => {
+                    let emb_nid = 0x8000 | (NID_TYPE_NORMAL_MESSAGE as u32);
+                    self.ndb.record_nid_high_water(emb_nid);
+                    let (emb_bid_data, emb_bid_sub, _, _) =
+                        self.build_message_node(emb_nid, emb, 1)?;
+                    let emb_sz = self.compute_tree_byte_size(emb_bid_data)
+                        + self.compute_subnode_byte_size(emb_bid_sub);
+                    att_subnodes.insert(
+                        emb_nid,
+                        SlEntry {
+                            nid: emb_nid,
+                            bid_data: emb_bid_data,
+                            bid_sub: emb_bid_sub,
+                        },
+                    );
+                    (ATTACH_EMBEDDED_MSG, emb_sz)
+                }
+                AttachmentDataRef::StreamBid(src_bid) => {
+                    let mut stream = src_store.open_attachment_stream(*src_bid)?;
+                    let total = stream.total_size()?;
+                    let dst_bid = self.ndb.write_data_tree_from_reader(&mut stream, total)?;
+                    external_props.push((PR_ATTACH_DATA_BIN, PT_BINARY, dst_bid));
+                    (ATTACH_BY_VALUE, total.min(u32::MAX as u64) as u32)
+                }
+                AttachmentDataRef::Inline(_) => (ATTACH_BY_VALUE, 0),
+            };
+
+            let mut pc = PropertyContext::new();
+            pc.set(PR_ATTACH_NUM, PT_LONG, att_num.to_le_bytes().to_vec());
+            pc.set(PR_ATTACH_METHOD, PT_LONG, method.to_le_bytes().to_vec());
+            pc.set(
+                PR_RENDERING_POSITION,
+                PT_LONG,
+                0xFFFF_FFFFu32.to_le_bytes().to_vec(),
+            );
+            pc.set(PR_DISPLAY_NAME, PT_UNICODE, encode_utf16le(&att.filename));
+            pc.set(
+                PR_ATTACH_FILENAME,
+                PT_UNICODE,
+                encode_utf16le(&att.filename),
+            );
+            pc.set(
+                PR_ATTACH_LONG_FILENAME,
+                PT_UNICODE,
+                encode_utf16le(&att.filename),
+            );
+            pc.set(
+                PR_ATTACH_MIME_TAG,
+                PT_UNICODE,
+                encode_utf16le(&att.mime_type),
+            );
+            if let Some(cid) = &att.content_id {
+                pc.set(PR_ATTACH_CONTENT_ID, PT_UNICODE, encode_utf16le(cid));
+            }
+            match &att.data {
+                AttachmentDataRef::Embedded(_) => {
+                    let emb_nid = 0x8000 | (NID_TYPE_NORMAL_MESSAGE as u32);
+                    let mut obj = [0u8; 8];
+                    obj[0..4].copy_from_slice(&emb_nid.to_le_bytes());
+                    obj[4..8].copy_from_slice(&extra_size.to_le_bytes());
+                    pc.set(PR_ATTACH_DATA_OBJ, PT_OBJECT, obj.to_vec());
+                }
+                AttachmentDataRef::Inline(bytes) => {
+                    pc.set(PR_ATTACH_DATA_BIN, PT_BINARY, bytes.clone());
+                }
+                AttachmentDataRef::StreamBid(_) => {}
+            }
+
+            let props_sum: u32 = pc
+                .props
+                .values()
+                .map(|p| p.data.len() as u32)
+                .sum::<u32>()
+                .saturating_add(4)
+                .saturating_add(extra_size);
+            pc.set(PR_ATTACH_SIZE, PT_LONG, props_sum.to_le_bytes().to_vec());
+
+            let blocks = pc.write_to_store_with_external_props(
+                &mut self.ndb,
+                &mut att_subnodes,
+                &external_props,
+            )?;
             let bid_data = self.ndb.write_data_blocks(&blocks)?;
             let bid_sub = self.ndb.write_subnodes(&att_subnodes)?;
             msg_subnodes.insert(

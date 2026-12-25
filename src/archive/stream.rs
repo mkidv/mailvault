@@ -5,42 +5,58 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::crypt::CryptMethod;
 use crate::eml::{parse_eml, write_eml};
-use crate::error::PstResult;
+use crate::error::{PstError, PstResult};
 use crate::filter::PstFilter;
 use crate::ltp::TcRow;
-use crate::mapi::{MapiStore, MapiStoreMut, NameIdMap, remap_message_props};
+use crate::mapi::{MapiStore, MapiStoreMut, NameIdMap, remap_lazy_message_props};
 use rimio::{RimIO, RimRead};
 
 use super::ROW_COMMIT_CHUNK;
-use super::dedup::{ReadDecision, index_existing_keys, try_read_filtered_message};
+use super::dedup::{ReadLazyDecision, index_existing_keys, try_read_filtered_message_lazy};
 use super::stats::{ArchiveProgress, ArchiveStats};
 
-/// Streams all matching messages from `reader` into an already-open `writer` with bounded message RAM.
+#[inline]
+fn check_cancelled(cancel: Option<&AtomicBool>) -> PstResult<()> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(PstError::Cancelled);
+    }
+    Ok(())
+}
+
+/// Streams all matching messages (including root-level `ipm_subtree_nid` messages) from `reader`
+/// into an already-open `writer`, streaming large attachments directly via `PstBlockRimRead`.
 #[allow(clippy::too_many_arguments)]
-fn stream_store_into_writer<
-    R: RimRead + ?Sized,
-    IO: RimIO + ?Sized,
-    F: FnMut(&ArchiveProgress<'_>),
->(
-    reader: &mut MapiStore<'_, R>,
+fn stream_store_into_writer<R: RimRead, IO: RimIO + ?Sized, F: FnMut(&ArchiveProgress<'_>)>(
+    reader: &mut MapiStore<R>,
     writer: &mut MapiStoreMut<'_, IO>,
     filter: &PstFilter,
     prop_remap: &BTreeMap<u16, u16>,
     seen_keys: &mut BTreeSet<String>,
     stats: &mut ArchiveStats,
+    cancel: Option<&AtomicBool>,
     on_progress: &mut F,
 ) -> PstResult<()> {
-    let folders = reader.walk_folders()?;
+    reader.set_read_mode(filter.read_mode);
+    let mut folders: Vec<(String, u32)> = Vec::new();
+    let root_nid = reader.ipm_subtree_nid;
+    if !reader.list_message_nids(root_nid)?.is_empty() {
+        folders.push((String::new(), root_nid));
+    }
+    for (p, fi) in reader.walk_folders()? {
+        folders.push((p, fi.nid));
+    }
     let total_folders = folders.len();
 
-    for (folder_idx, (folder_path, folder_info)) in folders.into_iter().enumerate() {
-        if !filter.matches_folder(&folder_path) {
+    for (folder_idx, (folder_path, folder_nid)) in folders.into_iter().enumerate() {
+        check_cancelled(cancel)?;
+        if !folder_path.is_empty() && !filter.matches_folder(&folder_path) {
             continue;
         }
-        let msg_nids = match reader.list_message_nids(folder_info.nid) {
+        let msg_nids = match reader.list_message_nids(folder_nid) {
             Ok(n) => n,
             Err(_) if filter.skip_corrupted => {
                 stats.messages_failed += 1;
@@ -53,36 +69,43 @@ fn stream_store_into_writer<
         let mut unread_added = 0u32;
 
         for msg_nid in msg_nids {
-            let mut msg = match try_read_filtered_message(reader, msg_nid, filter, seen_keys)? {
-                ReadDecision::Copy(m) => *m,
-                ReadDecision::SkippedFilter => {
+            check_cancelled(cancel)?;
+            let mut msg = match try_read_filtered_message_lazy(reader, msg_nid, filter, seen_keys)?
+            {
+                ReadLazyDecision::Copy(m) => *m,
+                ReadLazyDecision::SkippedFilter => {
                     stats.messages_skipped_filter += 1;
                     continue;
                 }
-                ReadDecision::SkippedDuplicate => {
+                ReadLazyDecision::SkippedDuplicate => {
                     stats.messages_skipped_duplicate += 1;
                     continue;
                 }
-                ReadDecision::Failed => {
+                ReadLazyDecision::Failed => {
                     stats.messages_failed += 1;
                     continue;
                 }
             };
             if !prop_remap.is_empty() {
-                remap_message_props(&mut msg, prop_remap);
+                remap_lazy_message_props(&mut msg, prop_remap);
             }
 
             let dst_nid = match target_folder_nid {
                 Some(id) => id,
                 None => {
-                    let id = writer.ensure_folder_path(&folder_path)?;
+                    let id = if folder_path.is_empty() {
+                        writer.ipm_subtree_nid
+                    } else {
+                        writer.ensure_folder_path(&folder_path)?
+                    };
                     target_folder_nid = Some(id);
                     stats.folders_processed += 1;
                     id
                 }
             };
 
-            let (_new_nid, row, is_unread) = writer.add_message_deferred(dst_nid, &msg)?;
+            let (_new_nid, row, is_unread) =
+                writer.add_message_lazy_deferred(dst_nid, &msg, reader)?;
             if is_unread {
                 unread_added += 1;
             }
@@ -141,8 +164,36 @@ pub fn ost_to_pst_with_progress<
     append: bool,
     display_name: &str,
     crypt: CryptMethod,
+    on_progress: F,
+) -> PstResult<ArchiveStats> {
+    ost_to_pst_with_control(
+        src_io,
+        dst_io,
+        filter,
+        append,
+        display_name,
+        crypt,
+        None,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ost_to_pst_with_control<
+    R: RimRead + ?Sized,
+    IO: RimIO + ?Sized,
+    F: FnMut(&ArchiveProgress<'_>),
+>(
+    src_io: &mut R,
+    dst_io: &mut IO,
+    filter: &PstFilter,
+    append: bool,
+    display_name: &str,
+    crypt: CryptMethod,
+    cancel: Option<&AtomicBool>,
     mut on_progress: F,
 ) -> PstResult<ArchiveStats> {
+    check_cancelled(cancel)?;
     let mut seen_keys: BTreeSet<String> = BTreeSet::new();
     if append && filter.deduplicate {
         index_existing_keys(dst_io, &mut seen_keys)?;
@@ -183,9 +234,11 @@ pub fn ost_to_pst_with_progress<
         &prop_remap,
         &mut seen_keys,
         &mut stats,
+        cancel,
         &mut on_progress,
     )?;
 
+    check_cancelled(cancel)?;
     writer.flush()?;
     Ok(stats)
 }
@@ -212,8 +265,32 @@ pub fn merge_psts_with_progress<IO: RimIO + ?Sized, F: FnMut(&ArchiveProgress<'_
     append: bool,
     display_name: &str,
     crypt: CryptMethod,
+    on_progress: F,
+) -> PstResult<ArchiveStats> {
+    merge_psts_with_control(
+        sources,
+        dst_io,
+        filter,
+        append,
+        display_name,
+        crypt,
+        None,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn merge_psts_with_control<IO: RimIO + ?Sized, F: FnMut(&ArchiveProgress<'_>)>(
+    sources: &mut [&mut dyn RimRead],
+    dst_io: &mut IO,
+    filter: &PstFilter,
+    append: bool,
+    display_name: &str,
+    crypt: CryptMethod,
+    cancel: Option<&AtomicBool>,
     mut on_progress: F,
 ) -> PstResult<ArchiveStats> {
+    check_cancelled(cancel)?;
     let mut seen_keys: BTreeSet<String> = BTreeSet::new();
     if append && filter.deduplicate {
         index_existing_keys(dst_io, &mut seen_keys)?;
@@ -236,7 +313,8 @@ pub fn merge_psts_with_progress<IO: RimIO + ?Sized, F: FnMut(&ArchiveProgress<'_
     let mut stats = ArchiveStats::default();
 
     for src in sources.iter_mut() {
-        let mut reader = MapiStore::open(*src)?;
+        check_cancelled(cancel)?;
+        let mut reader = MapiStore::open(&mut **src)?;
         let prop_remap = if let Ok(src_pc) = reader.read_name_to_id_map() {
             let src_map = NameIdMap::from_pc(&src_pc);
             if !src_map.is_empty() {
@@ -259,10 +337,12 @@ pub fn merge_psts_with_progress<IO: RimIO + ?Sized, F: FnMut(&ArchiveProgress<'_
             &prop_remap,
             &mut seen_keys,
             &mut stats,
+            cancel,
             &mut on_progress,
         )?;
     }
 
+    check_cancelled(cancel)?;
     if nameid_dirty {
         let _ = writer.set_name_to_id_map(&dst_nameid.to_pc());
     }
@@ -306,7 +386,7 @@ pub fn compact_pst_with_progress<
     on_progress: F,
 ) -> PstResult<ArchiveStats> {
     let display_name = {
-        let reader = MapiStore::open(src_io)?;
+        let reader = MapiStore::open(&mut *src_io)?;
         reader.display_name.clone()
     };
     ost_to_pst_with_progress(
@@ -343,10 +423,7 @@ pub fn eml_to_pst<IO: RimIO + ?Sized>(
 }
 
 /// Exports a single message (`message_nid`) from a `.pst`/`.ost` store into RFC 5322 `.eml` bytes.
-pub fn pst_to_eml<R: RimRead + ?Sized>(
-    store: &mut MapiStore<'_, R>,
-    message_nid: u32,
-) -> PstResult<Vec<u8>> {
+pub fn pst_to_eml<R: RimRead>(store: &mut MapiStore<R>, message_nid: u32) -> PstResult<Vec<u8>> {
     let msg = store.read_message(message_nid)?;
     Ok(write_eml(&msg))
 }

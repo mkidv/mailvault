@@ -5,6 +5,31 @@ All notable changes to **MailVault** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-25
+
+### Added
+- **Outlook `.pst` ANSI (v14/v15) Read-Only & Migration Support**:
+  - Full 32-bit ANSI NDB parsing (`PstFormat::Ansi14`, 512-byte ANSI header, 12-byte `BLOCKTRAILER`/`PAGETRAILER`, 12/16-byte BBT/NBT entries, 32-bit `XBLOCK`/`SLBLOCK`/`SIBLOCK`) + `PstChecker` support and direct migration to Unicode v23 via `archive` / `compact`.
+- **Lazy Message Reading & Bounded Previews (`MapiMessageLazy`)**:
+  - Added `MapiStore::read_message_lazy`, `MapiStore::read_recipients`, `MapiStore::read_attachment_bytes(data, max_bytes)`, and `AttachmentStreamRef::size_bytes` (`PR_ATTACH_SIZE` `0x0E20`).
+- **End-to-End Streaming PST → PST Attachment Copy**:
+  - `MapiStoreMut::add_message_lazy_deferred` and `PropertyContext::write_to_store_with_external_props` stream large subnode-backed attachments directly via `PstBlockRimRead` → `NdbStore::write_data_tree_from_reader` during `archive`, `merge`, `split`, and `compact`.
+- **Cooperative Job Cancellation (`MailError::Cancelled`)**:
+  - Added `.cancel_flag(&AtomicBool)` on `ArchiveJob`, `MergeJob`, `SplitJob`, and `CompactJob`.
+- **Best-Effort CLI & Filter Mode**:
+  - Exposed `MailFilter::read_mode` / `.best_effort(bool)` and CLI `--best-effort` flag across `archive`, `merge`, `split`, `compact`, `convert`, and `extract`.
+- **End-to-End CLI Test Suite (`tests/cli_e2e.rs`)**:
+  - Validates the real `mailvault` binary across `inspect`, `check`, `archive` (same-file guard, `--dry-run`, `--overwrite`, `--best-effort`), `split`, `convert`, `extract`, `unlock`, and exit codes.
+
+### Changed
+- **Breaking API Change — Owned `NdbReader<R>`, `MapiStore<R>`, and `PstChecker<R>`**:
+  - Removed the mandatory lifetime parameter `'a`; readers now accept either an owned `RimRead` (e.g. `ReadOnlyFileRimIO`, eliminating self-referencing wrappers like `ouroboros`) or a mutable borrow (`&mut R`), with `into_inner(self) -> R`.
+
+### Fixed
+- **Outlook `PR_SUBJECT` Prefix (`[MS-PST]` §2.5.3.1.1.1)**: Automatically strips the `\u{0001}<len>` prefix stored by Outlook in `PR_SUBJECT` across `list_message_headers`, `read_message_summary`, `read_message`, and `read_message_lazy`.
+- **Exchange SMTP Address Resolution**: Added `PR_SENDER_SMTP_ADDRESS` (`0x5D01`), `PR_SENT_REPRESENTING_SMTP_ADDRESS` (`0x5D02`), and `PR_SMTP_ADDRESS` (`0x39FE`), preferring real SMTP addresses over Exchange X.500 DNs (`/O=...`).
+- **Root-Level `ipm_subtree_nid` Messages**: Messages stored directly at the archive root (`ipm_subtree_nid`) are now preserved and deduplicated during `archive`, `merge`, `split`, `compact`, and `extract_attachments`.
+
 ## [0.7.2] - 2026-12-25
 
 ### Changed

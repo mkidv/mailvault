@@ -143,7 +143,13 @@ pub const PR_ATTACH_MIME_TAG: u16 = 0x370E;
 pub const PR_ATTACH_CONTENT_ID: u16 = 0x3712;
 
 pub const PR_DISPLAY_TYPE: u16 = 0x3900;
+/// Exchange SMTP address on recipients (`PT_UNICODE` / `PT_STRING8`).
+pub const PR_SMTP_ADDRESS: u16 = 0x39FE;
 pub const PR_INTERNET_CPID: u16 = 0x3FDE;
+/// Exchange SMTP address of the message sender (`PT_UNICODE` / `PT_STRING8`).
+pub const PR_SENDER_SMTP_ADDRESS: u16 = 0x5D01;
+/// Exchange SMTP address of the sent-representing user (`PT_UNICODE` / `PT_STRING8`).
+pub const PR_SENT_REPRESENTING_SMTP_ADDRESS: u16 = 0x5D02;
 
 pub const PR_LTP_ROW_ID: u16 = 0x67F2;
 pub const PR_LTP_ROW_VER: u16 = 0x67F3;
@@ -212,4 +218,38 @@ pub fn filetime_to_unix_secs(ft: u64) -> i64 {
     } else {
         -(((FILETIME_UNIX_EPOCH - ft) / TICKS_PER_SEC) as i64)
     }
+}
+
+/// Strips the `[MS-PST]` §2.5.3.1.1.1 subject prefix (`\u{0001}<prefix_len_char>`) stored by Outlook
+/// in `PR_SUBJECT` when a subject prefix (`RE:`, `FW:`, etc.) is encoded.
+#[inline]
+pub fn clean_mapi_subject(raw: &str) -> &str {
+    if let Some(rest) = raw.strip_prefix('\u{0001}') {
+        let mut chars = rest.chars();
+        chars.next();
+        chars.as_str()
+    } else {
+        raw
+    }
+}
+
+/// Selects the best SMTP address from an explicit Exchange SMTP property (`0x5D01`/`0x5D02`/`0x39FE`)
+/// and a fallback MAPI address (`PR_SENDER_EMAIL_ADDRESS` / `PR_EMAIL_ADDRESS`), preferring any
+/// valid `@` SMTP address over an Exchange X.500 DN (`/O=...`).
+pub fn prefer_smtp_address(
+    smtp: Option<alloc::string::String>,
+    fallback: Option<alloc::string::String>,
+) -> Option<alloc::string::String> {
+    if let Some(s) = smtp.as_ref()
+        && s.contains('@')
+    {
+        return smtp;
+    }
+    if let Some(f) = fallback.as_ref()
+        && f.contains('@')
+    {
+        return fallback;
+    }
+    smtp.filter(|s| !s.is_empty())
+        .or_else(|| fallback.filter(|s| !s.is_empty()))
 }

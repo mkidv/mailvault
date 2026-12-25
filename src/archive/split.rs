@@ -6,17 +6,26 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::crypt::CryptMethod;
-use crate::error::PstResult;
+use crate::error::{PstError, PstResult};
 use crate::filter::PstFilter;
 use crate::ltp::{PropertyContext, TcRow};
-use crate::mapi::{FolderInfo, MapiMessage, MapiStore, MapiStoreMut};
+use crate::mapi::{MapiMessageLazy, MapiStore, MapiStoreMut};
 use rimio::{RimIO, RimRead};
 
 use super::ROW_COMMIT_CHUNK;
-use super::dedup::{ReadDecision, try_read_filtered_message};
+use super::dedup::{ReadLazyDecision, try_read_filtered_message_lazy};
 use super::stats::{ArchiveProgress, ArchiveStats};
+
+#[inline]
+fn check_cancelled(cancel: Option<&AtomicBool>) -> PstResult<()> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(PstError::Cancelled);
+    }
+    Ok(())
+}
 
 /// Strategy controlling how [`split_pst`] partitions a source archive into multiple `.pst` parts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,9 +129,46 @@ pub fn split_pst_with_progress<
     make_part_io: M,
     on_progress: F,
 ) -> PstResult<SplitStats> {
+    split_pst_with_control(
+        src_io,
+        strategy,
+        filter,
+        display_name,
+        crypt,
+        None,
+        make_part_io,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn split_pst_with_control<
+    R: RimRead + ?Sized,
+    IO: RimIO,
+    M: FnMut(&str) -> PstResult<IO>,
+    F: FnMut(&ArchiveProgress<'_>),
+>(
+    src_io: &mut R,
+    strategy: SplitStrategy,
+    filter: &PstFilter,
+    display_name: &str,
+    crypt: CryptMethod,
+    cancel: Option<&AtomicBool>,
+    make_part_io: M,
+    on_progress: F,
+) -> PstResult<SplitStats> {
+    check_cancelled(cancel)?;
     let mut reader = MapiStore::open(src_io)?;
+    reader.set_read_mode(filter.read_mode);
     let nameid = reader.read_name_to_id_map().ok();
-    let folders = reader.walk_folders()?;
+    let mut folders: Vec<(String, u32)> = Vec::new();
+    let root_nid = reader.ipm_subtree_nid;
+    if !reader.list_message_nids(root_nid)?.is_empty() {
+        folders.push((String::new(), root_nid));
+    }
+    for (p, fi) in reader.walk_folders()? {
+        folders.push((p, fi.nid));
+    }
 
     match strategy {
         SplitStrategy::ByYear => split_by_year(
@@ -132,6 +178,7 @@ pub fn split_pst_with_progress<
             filter,
             display_name,
             crypt,
+            cancel,
             make_part_io,
             on_progress,
         ),
@@ -142,6 +189,7 @@ pub fn split_pst_with_progress<
             filter,
             display_name,
             crypt,
+            cancel,
             make_part_io,
             on_progress,
         ),
@@ -154,6 +202,7 @@ pub fn split_pst_with_progress<
             crypt,
             Some(b.max(512 * 1024)),
             None,
+            cancel,
             make_part_io,
             on_progress,
         ),
@@ -166,6 +215,7 @@ pub fn split_pst_with_progress<
             crypt,
             None,
             Some(c.max(1)),
+            cancel,
             make_part_io,
             on_progress,
         ),
@@ -186,10 +236,11 @@ impl OpenPartState {
         }
     }
 
-    fn push<IO: RimIO>(
+    fn push<R: RimRead, IO: RimIO>(
         &mut self,
         fp: &str,
-        msg: MapiMessage,
+        msg: MapiMessageLazy,
+        reader: &mut MapiStore<R>,
         w: &mut MapiStoreMut<'_, IO>,
         part_stats: &mut ArchiveStats,
         total: &mut ArchiveStats,
@@ -197,7 +248,11 @@ impl OpenPartState {
         let fnid = match self.folder_nids.get(fp).copied() {
             Some(id) => id,
             None => {
-                let id = w.ensure_folder_path(fp)?;
+                let id = if fp.is_empty() {
+                    w.ipm_subtree_nid
+                } else {
+                    w.ensure_folder_path(fp)?
+                };
                 self.folder_nids.insert(fp.to_string(), id);
                 part_stats.folders_processed += 1;
                 id
@@ -209,7 +264,7 @@ impl OpenPartState {
         {
             w.commit_folder_rows(pf, rows, unread)?;
         }
-        let (_nid, row, unread) = w.add_message_deferred(fnid, &msg)?;
+        let (_nid, row, unread) = w.add_message_lazy_deferred(fnid, &msg, reader)?;
         part_stats.attachments_copied += msg.attachments.len();
         part_stats.messages_copied += 1;
         total.attachments_copied += msg.attachments.len();
@@ -241,37 +296,39 @@ impl OpenPartState {
 
 /// Writes a list of `(folder_path, msg_nids)` groups into a single lazily-created output part.
 #[allow(clippy::too_many_arguments)]
-fn write_single_part<R: RimRead + ?Sized, IO: RimIO, M: FnMut(&str) -> PstResult<IO>>(
-    reader: &mut MapiStore<'_, R>,
+fn write_single_part<R: RimRead, IO: RimIO, M: FnMut(&str) -> PstResult<IO>>(
+    reader: &mut MapiStore<R>,
     groups: &[(String, Vec<u32>)],
     label: &str,
     part_display_name: &str,
     nameid: Option<&PropertyContext>,
     filter: &PstFilter,
     crypt: CryptMethod,
+    cancel: Option<&AtomicBool>,
     seen_keys: &mut BTreeSet<String>,
     result: &mut SplitStats,
     make_part_io: &mut M,
 ) -> PstResult<()> {
     let mut part_stats = ArchiveStats::default();
-    let mut first: Option<(String, MapiMessage, usize, usize)> = None;
+    let mut first: Option<(String, MapiMessageLazy, usize, usize)> = None;
 
     'find_first: for (gi, (fp, nids)) in groups.iter().enumerate() {
         for (mi, &mid) in nids.iter().enumerate() {
-            match try_read_filtered_message(reader, mid, filter, seen_keys)? {
-                ReadDecision::Copy(m) => {
+            check_cancelled(cancel)?;
+            match try_read_filtered_message_lazy(reader, mid, filter, seen_keys)? {
+                ReadLazyDecision::Copy(m) => {
                     first = Some((fp.clone(), *m, gi, mi + 1));
                     break 'find_first;
                 }
-                ReadDecision::SkippedFilter => {
+                ReadLazyDecision::SkippedFilter => {
                     part_stats.messages_skipped_filter += 1;
                     result.total.messages_skipped_filter += 1;
                 }
-                ReadDecision::SkippedDuplicate => {
+                ReadLazyDecision::SkippedDuplicate => {
                     part_stats.messages_skipped_duplicate += 1;
                     result.total.messages_skipped_duplicate += 1;
                 }
-                ReadDecision::Failed => {
+                ReadLazyDecision::Failed => {
                     part_stats.messages_failed += 1;
                     result.total.messages_failed += 1;
                 }
@@ -292,6 +349,7 @@ fn write_single_part<R: RimRead + ?Sized, IO: RimIO, M: FnMut(&str) -> PstResult
     state.push(
         &first_fp,
         first_msg,
+        reader,
         &mut writer,
         &mut part_stats,
         &mut result.total,
@@ -300,28 +358,37 @@ fn write_single_part<R: RimRead + ?Sized, IO: RimIO, M: FnMut(&str) -> PstResult
     for (gi, (fp, nids)) in groups.iter().enumerate().skip(start_gi) {
         let skip = if gi == start_gi { start_mi } else { 0 };
         for &mid in nids.iter().skip(skip) {
-            let msg = match try_read_filtered_message(reader, mid, filter, seen_keys)? {
-                ReadDecision::Copy(m) => *m,
-                ReadDecision::SkippedFilter => {
+            check_cancelled(cancel)?;
+            let msg = match try_read_filtered_message_lazy(reader, mid, filter, seen_keys)? {
+                ReadLazyDecision::Copy(m) => *m,
+                ReadLazyDecision::SkippedFilter => {
                     part_stats.messages_skipped_filter += 1;
                     result.total.messages_skipped_filter += 1;
                     continue;
                 }
-                ReadDecision::SkippedDuplicate => {
+                ReadLazyDecision::SkippedDuplicate => {
                     part_stats.messages_skipped_duplicate += 1;
                     result.total.messages_skipped_duplicate += 1;
                     continue;
                 }
-                ReadDecision::Failed => {
+                ReadLazyDecision::Failed => {
                     part_stats.messages_failed += 1;
                     result.total.messages_failed += 1;
                     continue;
                 }
             };
-            state.push(fp, msg, &mut writer, &mut part_stats, &mut result.total)?;
+            state.push(
+                fp,
+                msg,
+                reader,
+                &mut writer,
+                &mut part_stats,
+                &mut result.total,
+            )?;
         }
     }
 
+    check_cancelled(cancel)?;
     let size_bytes = state.finish(&mut writer)?;
     result.total.folders_processed += part_stats.folders_processed;
     result.parts.push(SplitPartStats {
@@ -334,26 +401,28 @@ fn write_single_part<R: RimRead + ?Sized, IO: RimIO, M: FnMut(&str) -> PstResult
 
 #[allow(clippy::too_many_arguments)]
 fn split_by_year<
-    R: RimRead + ?Sized,
+    R: RimRead,
     IO: RimIO,
     M: FnMut(&str) -> PstResult<IO>,
     F: FnMut(&ArchiveProgress<'_>),
 >(
-    reader: &mut MapiStore<'_, R>,
-    folders: &[(String, FolderInfo)],
+    reader: &mut MapiStore<R>,
+    folders: &[(String, u32)],
     nameid: Option<&PropertyContext>,
     filter: &PstFilter,
     display_name: &str,
     crypt: CryptMethod,
+    cancel: Option<&AtomicBool>,
     mut make_part_io: M,
     mut on_progress: F,
 ) -> PstResult<SplitStats> {
     let mut by_year: BTreeMap<String, BTreeMap<String, Vec<u32>>> = BTreeMap::new();
-    for (folder_path, folder_info) in folders {
-        if !filter.matches_folder(folder_path) {
+    for (folder_path, folder_nid) in folders {
+        check_cancelled(cancel)?;
+        if !folder_path.is_empty() && !filter.matches_folder(folder_path) {
             continue;
         }
-        for hdr in reader.list_message_headers(folder_info.nid)? {
+        for hdr in reader.list_message_headers(*folder_nid)? {
             let label = hdr
                 .timestamp
                 .and_then(|ts| time::OffsetDateTime::from_unix_timestamp(ts).ok())
@@ -373,6 +442,7 @@ fn split_by_year<
     let total_groups = by_year.len();
 
     for (idx, (year_label, folder_map)) in by_year.into_iter().enumerate() {
+        check_cancelled(cancel)?;
         let groups: Vec<(String, Vec<u32>)> = folder_map.into_iter().collect();
         let part_name = format!("{display_name} ({year_label})");
         write_single_part(
@@ -383,6 +453,7 @@ fn split_by_year<
             nameid,
             filter,
             crypt,
+            cancel,
             &mut seen_keys,
             &mut result,
             &mut make_part_io,
@@ -401,17 +472,18 @@ fn split_by_year<
 
 #[allow(clippy::too_many_arguments)]
 fn split_by_folder<
-    R: RimRead + ?Sized,
+    R: RimRead,
     IO: RimIO,
     M: FnMut(&str) -> PstResult<IO>,
     F: FnMut(&ArchiveProgress<'_>),
 >(
-    reader: &mut MapiStore<'_, R>,
-    folders: &[(String, FolderInfo)],
+    reader: &mut MapiStore<R>,
+    folders: &[(String, u32)],
     nameid: Option<&PropertyContext>,
     filter: &PstFilter,
     display_name: &str,
     crypt: CryptMethod,
+    cancel: Option<&AtomicBool>,
     mut make_part_io: M,
     mut on_progress: F,
 ) -> PstResult<SplitStats> {
@@ -419,14 +491,23 @@ fn split_by_folder<
     let mut seen_keys = BTreeSet::new();
     let total_folders = folders.len();
 
-    for (idx, (folder_path, folder_info)) in folders.iter().enumerate() {
-        if !filter.matches_folder(folder_path) {
+    for (idx, (folder_path, folder_nid)) in folders.iter().enumerate() {
+        check_cancelled(cancel)?;
+        if !folder_path.is_empty() && !filter.matches_folder(folder_path) {
             continue;
         }
-        let nids = reader.list_message_nids(folder_info.nid)?;
+        let nids = reader.list_message_nids(*folder_nid)?;
         if !nids.is_empty() {
-            let label = sanitize_label(folder_path);
-            let part_name = format!("{display_name} - {folder_path}");
+            let label = if folder_path.is_empty() {
+                String::from("root")
+            } else {
+                sanitize_label(folder_path)
+            };
+            let part_name = if folder_path.is_empty() {
+                format!("{display_name} - Root")
+            } else {
+                format!("{display_name} - {folder_path}")
+            };
             let groups = [(folder_path.clone(), nids)];
             write_single_part(
                 reader,
@@ -436,6 +517,7 @@ fn split_by_folder<
                 nameid,
                 filter,
                 crypt,
+                cancel,
                 &mut seen_keys,
                 &mut result,
                 &mut make_part_io,
@@ -455,30 +537,32 @@ fn split_by_folder<
 
 #[allow(clippy::too_many_arguments)]
 fn split_by_limit<
-    R: RimRead + ?Sized,
+    R: RimRead,
     IO: RimIO,
     M: FnMut(&str) -> PstResult<IO>,
     F: FnMut(&ArchiveProgress<'_>),
 >(
-    reader: &mut MapiStore<'_, R>,
-    folders: &[(String, FolderInfo)],
+    reader: &mut MapiStore<R>,
+    folders: &[(String, u32)],
     nameid: Option<&PropertyContext>,
     filter: &PstFilter,
     display_name: &str,
     crypt: CryptMethod,
     limit_bytes: Option<u64>,
     limit_msgs: Option<usize>,
+    cancel: Option<&AtomicBool>,
     mut make_part_io: M,
     mut on_progress: F,
 ) -> PstResult<SplitStats> {
     let mut result = SplitStats::default();
     let mut seen_keys = BTreeSet::new();
     let mut queue: Vec<(String, Vec<u32>)> = Vec::new();
-    for (fp, fi) in folders {
-        if !filter.matches_folder(fp) {
+    for (fp, fnid) in folders {
+        check_cancelled(cancel)?;
+        if !fp.is_empty() && !filter.matches_folder(fp) {
             continue;
         }
-        let nids = reader.list_message_nids(fi.nid)?;
+        let nids = reader.list_message_nids(*fnid)?;
         if !nids.is_empty() {
             queue.push((fp.clone(), nids));
         }
@@ -489,8 +573,9 @@ fn split_by_limit<
     let mut m_idx = 0usize;
 
     while q_idx < queue.len() {
-        let mut first_accepted: Option<(String, MapiMessage)> = None;
+        let mut first_accepted: Option<(String, MapiMessageLazy)> = None;
         while q_idx < queue.len() {
+            check_cancelled(cancel)?;
             if m_idx >= queue[q_idx].1.len() {
                 on_progress(&ArchiveProgress {
                     current_folder: &queue[q_idx].0,
@@ -506,14 +591,14 @@ fn split_by_limit<
             }
             let mid = queue[q_idx].1[m_idx];
             m_idx += 1;
-            match try_read_filtered_message(reader, mid, filter, &mut seen_keys)? {
-                ReadDecision::Copy(m) => {
+            match try_read_filtered_message_lazy(reader, mid, filter, &mut seen_keys)? {
+                ReadLazyDecision::Copy(m) => {
                     first_accepted = Some((queue[q_idx].0.clone(), *m));
                     break;
                 }
-                ReadDecision::SkippedFilter => result.total.messages_skipped_filter += 1,
-                ReadDecision::SkippedDuplicate => result.total.messages_skipped_duplicate += 1,
-                ReadDecision::Failed => result.total.messages_failed += 1,
+                ReadLazyDecision::SkippedFilter => result.total.messages_skipped_filter += 1,
+                ReadLazyDecision::SkippedDuplicate => result.total.messages_skipped_duplicate += 1,
+                ReadLazyDecision::Failed => result.total.messages_failed += 1,
             }
         }
 
@@ -534,12 +619,14 @@ fn split_by_limit<
         state.push(
             &first_fp,
             first_msg,
+            reader,
             &mut writer,
             &mut part_stats,
             &mut result.total,
         )?;
 
         while q_idx < queue.len() {
+            check_cancelled(cancel)?;
             let hit_size = limit_bytes.is_some_and(|lim| writer.ndb.amap.file_eof() >= lim);
             let hit_count = limit_msgs.is_some_and(|lim| part_stats.messages_copied >= lim);
             if hit_size || hit_count {
@@ -560,28 +647,36 @@ fn split_by_limit<
             }
             let mid = queue[q_idx].1[m_idx];
             m_idx += 1;
-            let msg = match try_read_filtered_message(reader, mid, filter, &mut seen_keys)? {
-                ReadDecision::Copy(m) => *m,
-                ReadDecision::SkippedFilter => {
+            let msg = match try_read_filtered_message_lazy(reader, mid, filter, &mut seen_keys)? {
+                ReadLazyDecision::Copy(m) => *m,
+                ReadLazyDecision::SkippedFilter => {
                     part_stats.messages_skipped_filter += 1;
                     result.total.messages_skipped_filter += 1;
                     continue;
                 }
-                ReadDecision::SkippedDuplicate => {
+                ReadLazyDecision::SkippedDuplicate => {
                     part_stats.messages_skipped_duplicate += 1;
                     result.total.messages_skipped_duplicate += 1;
                     continue;
                 }
-                ReadDecision::Failed => {
+                ReadLazyDecision::Failed => {
                     part_stats.messages_failed += 1;
                     result.total.messages_failed += 1;
                     continue;
                 }
             };
             let fp = queue[q_idx].0.clone();
-            state.push(&fp, msg, &mut writer, &mut part_stats, &mut result.total)?;
+            state.push(
+                &fp,
+                msg,
+                reader,
+                &mut writer,
+                &mut part_stats,
+                &mut result.total,
+            )?;
         }
 
+        check_cancelled(cancel)?;
         let size_bytes = state.finish(&mut writer)?;
         result.total.folders_processed += part_stats.folders_processed;
         result.parts.push(SplitPartStats {

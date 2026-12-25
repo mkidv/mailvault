@@ -51,6 +51,8 @@ pub struct MailFilter {
     pub deduplicate: bool,
     /// Skip unreadable/corrupted messages instead of aborting the operation.
     pub skip_corrupted: bool,
+    /// Controls how corrupted sub-items (recipients, attachments, embedded messages) are handled.
+    pub read_mode: crate::mapi::ReadMode,
 }
 
 /// Backwards-friendly alias.
@@ -211,6 +213,24 @@ impl MailFilter {
     #[inline]
     pub fn skip_corrupted(mut self, enabled: bool) -> Self {
         self.skip_corrupted = enabled;
+        self
+    }
+
+    /// Sets [`Self::read_mode`] (`ReadMode::Strict` by default, or `ReadMode::BestEffort`).
+    #[inline]
+    pub fn read_mode(mut self, mode: crate::mapi::ReadMode) -> Self {
+        self.read_mode = mode;
+        self
+    }
+
+    /// Convenience helper enabling [`crate::mapi::ReadMode::BestEffort`] partial recovery.
+    #[inline]
+    pub fn best_effort(mut self, enabled: bool) -> Self {
+        self.read_mode = if enabled {
+            crate::mapi::ReadMode::BestEffort
+        } else {
+            crate::mapi::ReadMode::Strict
+        };
         self
     }
 

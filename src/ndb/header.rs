@@ -17,6 +17,9 @@ pub const NDB_MAGIC: u32 = 0x4E44_4221;
 pub const CLIENT_MAGIC: u16 = 0x4D53;
 /// Client magic `SO` (`0x4F53` little-endian) used by Outlook 2013+ `.ost` (v36).
 pub const CLIENT_MAGIC_OST: u16 = 0x4F53;
+/// Legacy ANSI PST format versions (Outlook 97–2002).
+pub const VER_ANSI_14: u16 = 14;
+pub const VER_ANSI_15: u16 = 15;
 /// Standard Unicode PST/OST format version (v23).
 pub const VER_UNICODE_23: u16 = 23;
 /// Outlook 2013+ OST format version (v36).
@@ -104,6 +107,8 @@ impl PstRoot {
 /// Format variant derived from `HEADER.wVer`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PstFormat {
+    /// Legacy ANSI PST (v14/v15, 32-bit offsets/BIDs, 512-byte pages, read-only).
+    Ansi14,
     /// Standard Unicode PST/OST (v23, 512-byte pages).
     Unicode23,
     /// Outlook 2013+ OST (v36, 4096-byte pages).
@@ -114,7 +119,7 @@ impl PstFormat {
     #[inline]
     pub const fn page_size(self) -> usize {
         match self {
-            Self::Unicode23 => 512,
+            Self::Ansi14 | Self::Unicode23 => 512,
             Self::Ost2013 => 4096,
         }
     }
@@ -122,6 +127,7 @@ impl PstFormat {
     #[inline]
     pub const fn page_trailer_size(self) -> usize {
         match self {
+            Self::Ansi14 => 12,
             Self::Unicode23 => 16,
             Self::Ost2013 => 24,
         }
@@ -130,6 +136,7 @@ impl PstFormat {
     #[inline]
     pub const fn block_trailer_size(self) -> usize {
         match self {
+            Self::Ansi14 => 12,
             Self::Unicode23 => 16,
             Self::Ost2013 => 24,
         }
@@ -138,7 +145,7 @@ impl PstFormat {
     #[inline]
     pub const fn block_alignment(self) -> u64 {
         match self {
-            Self::Unicode23 => 64,
+            Self::Ansi14 | Self::Unicode23 => 64,
             Self::Ost2013 => 512,
         }
     }
@@ -146,9 +153,15 @@ impl PstFormat {
     #[inline]
     pub const fn max_block_payload(self) -> usize {
         match self {
+            Self::Ansi14 => 8180,
             Self::Unicode23 => 8176,
             Self::Ost2013 => 65512,
         }
+    }
+
+    #[inline]
+    pub const fn is_ansi(self) -> bool {
+        matches!(self, Self::Ansi14)
     }
 
     #[inline]
@@ -237,6 +250,7 @@ impl PstHeader {
     /// Returns the detected PST/OST format variant.
     pub fn format(&self) -> PstResult<PstFormat> {
         match self.w_ver {
+            VER_ANSI_14 | VER_ANSI_15 => Ok(PstFormat::Ansi14),
             23..=35 => Ok(PstFormat::Unicode23),
             36 => Ok(PstFormat::Ost2013),
             other => Err(PstError::UnsupportedVersion(other)),
@@ -305,6 +319,9 @@ impl PstHeader {
         }
 
         let w_ver = u16::from_le_bytes(buf[10..12].try_into().unwrap());
+        if w_ver == VER_ANSI_14 || w_ver == VER_ANSI_15 {
+            return Self::from_ansi_bytes(buf, dw_magic, dw_crc_partial, w_magic_client, w_ver);
+        }
         if w_ver < VER_UNICODE_23 {
             return Err(PstError::UnsupportedVersion(w_ver));
         }
@@ -366,6 +383,81 @@ impl PstHeader {
             rgb_version_encoded: [buf[528], buf[529], buf[530]],
             b_lock_semaphore: buf[531],
             rgb_lock,
+        })
+    }
+
+    /// Parses and validates an ANSI v14/v15 PST header (`[MS-PST]` §2.2.2.6 ANSI).
+    fn from_ansi_bytes(
+        buf: &[u8; HEADER_SIZE],
+        dw_magic: u32,
+        dw_crc_partial: u32,
+        w_magic_client: u16,
+        w_ver: u16,
+    ) -> PstResult<Self> {
+        let b_sentinel = buf[460];
+        if b_sentinel != HEADER_SENTINEL {
+            return Err(PstError::InvalidHeader(
+                "invalid ANSI sentinel at offset 460 (expected 0x80)",
+            ));
+        }
+        let b_crypt_method = CryptMethod::from_u8(buf[461])?;
+        let mut rgnid = [0u32; 32];
+        for (i, slot) in rgnid.iter_mut().enumerate() {
+            let off = 36 + i * 4;
+            *slot = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+        }
+        // ANSI ROOT (40 bytes at offset 164..204)
+        let r = &buf[164..204];
+        let root = PstRoot {
+            dw_reserved: u32::from_le_bytes(r[0..4].try_into().unwrap()),
+            ib_file_eof: u32::from_le_bytes(r[4..8].try_into().unwrap()) as u64,
+            ib_amap_last: u32::from_le_bytes(r[8..12].try_into().unwrap()) as u64,
+            cb_amap_free: u32::from_le_bytes(r[12..16].try_into().unwrap()) as u64,
+            cb_pmap_free: u32::from_le_bytes(r[16..20].try_into().unwrap()) as u64,
+            bref_nbt: Bref::new(
+                u32::from_le_bytes(r[20..24].try_into().unwrap()) as u64,
+                u32::from_le_bytes(r[24..28].try_into().unwrap()) as u64,
+            ),
+            bref_bbt: Bref::new(
+                u32::from_le_bytes(r[28..32].try_into().unwrap()) as u64,
+                u32::from_le_bytes(r[32..36].try_into().unwrap()) as u64,
+            ),
+            f_amap_valid: r[36],
+            b_reserved: r[37],
+            w_reserved: u16::from_le_bytes(r[38..40].try_into().unwrap()),
+        };
+        let mut rgb_fm = [0u8; 128];
+        rgb_fm.copy_from_slice(&buf[204..332]);
+        let mut rgb_fp = [0u8; 128];
+        rgb_fp.copy_from_slice(&buf[332..460]);
+
+        Ok(Self {
+            dw_magic,
+            dw_crc_partial,
+            w_magic_client,
+            w_ver,
+            w_ver_client: u16::from_le_bytes(buf[12..14].try_into().unwrap()),
+            b_platform_create: buf[14],
+            b_platform_access: buf[15],
+            dw_reserved1: u32::from_le_bytes(buf[16..20].try_into().unwrap()),
+            dw_reserved2: u32::from_le_bytes(buf[20..24].try_into().unwrap()),
+            bid_unused: 0,
+            bid_next_b: u32::from_le_bytes(buf[24..28].try_into().unwrap()) as u64,
+            bid_next_p: u32::from_le_bytes(buf[28..32].try_into().unwrap()) as u64,
+            dw_unique: u32::from_le_bytes(buf[32..36].try_into().unwrap()),
+            rgnid,
+            qw_unused: 0,
+            root,
+            dw_align: 0,
+            rgb_fm,
+            rgb_fp,
+            b_sentinel,
+            b_crypt_method,
+            rgb_reserved: [buf[462], buf[463]],
+            dw_crc_full: 0,
+            rgb_version_encoded: [0; 3],
+            b_lock_semaphore: 0,
+            rgb_lock: [0; 32],
         })
     }
 

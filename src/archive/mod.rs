@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: MIT
 
-//! Direct archiving, merging, splitting, and maintenance operations (O(1)-RAM streaming).
+//! Direct archiving, merging, splitting, and maintenance operations (bounded-memory streaming).
 
 mod dedup;
-mod split;
+pub(crate) mod split;
 mod stats;
-mod stream;
+pub(crate) mod stream;
 
 /// Maximum Contents Table `TcRow`s buffered before committing a folder's Contents Table.
-/// Actual message bodies & attachments are written to disk immediately (O(1) message RAM).
 pub(super) const ROW_COMMIT_CHUNK: usize = 512;
 
 pub use dedup::message_dedup_key;

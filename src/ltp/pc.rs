@@ -137,8 +137,8 @@ impl PropertyContext {
     }
 
     /// Reads a Property Context from an `NdbReader` given the node's `(bid_data, bid_sub)`.
-    pub fn read_from_reader<R: RimRead + ?Sized>(
-        ndb: &mut NdbReader<'_, R>,
+    pub fn read_from_reader<R: RimRead>(
+        ndb: &mut NdbReader<R>,
         bid_data: u64,
         bid_sub: u64,
     ) -> PstResult<Self> {
@@ -149,8 +149,8 @@ impl PropertyContext {
     /// Reads a Property Context from an `NdbReader`, optionally deferring a subnode-backed
     /// binary property (`defer_prop_id`) so callers can stream it via `NdbReader::open_data_stream`
     /// without loading multi-megabyte payloads into RAM.
-    pub fn read_from_reader_deferring<R: RimRead + ?Sized>(
-        ndb: &mut NdbReader<'_, R>,
+    pub fn read_from_reader_deferring<R: RimRead>(
+        ndb: &mut NdbReader<R>,
         bid_data: u64,
         bid_sub: u64,
         defer_prop_id: Option<u16>,
@@ -247,8 +247,35 @@ impl PropertyContext {
         ndb: &mut NdbStore<'_, IO>,
         subnodes: &mut BTreeMap<u32, SlEntry>,
     ) -> PstResult<Vec<Vec<u8>>> {
+        self.write_to_store_with_external_props(ndb, subnodes, &[])
+    }
+
+    /// Serializes this Property Context into HN blocks, attaching pre-written subnode-backed
+    /// properties (`(prop_id, prop_type, bid_data)`) without buffering their bytes in RAM.
+    pub fn write_to_store_with_external_props<IO: RimIO + ?Sized>(
+        &self,
+        ndb: &mut NdbStore<'_, IO>,
+        subnodes: &mut BTreeMap<u32, SlEntry>,
+        external_props: &[(u16, u16, u64)],
+    ) -> PstResult<Vec<Vec<u8>>> {
         let mut hn = HnBuilder::new(CLIENT_SIG_PC);
         let mut bth_map: BTreeMap<u16, [u8; 6]> = BTreeMap::new();
+
+        for &(prop_id, prop_type, bid_data) in external_props {
+            let sub_nid = ndb.alloc_nid(0x1F);
+            subnodes.insert(
+                sub_nid,
+                SlEntry {
+                    nid: sub_nid,
+                    bid_data,
+                    bid_sub: 0,
+                },
+            );
+            let mut val_bytes = [0u8; 6];
+            val_bytes[0..2].copy_from_slice(&prop_type.to_le_bytes());
+            val_bytes[2..6].copy_from_slice(&sub_nid.to_le_bytes());
+            bth_map.insert(prop_id, val_bytes);
+        }
 
         for (&prop_id, raw) in &self.props {
             let mut val_bytes = [0u8; 6];

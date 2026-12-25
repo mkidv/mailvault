@@ -4,11 +4,11 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::AtomicBool;
 
-use crate::archive::{
-    ArchiveProgress, ArchiveStats, SplitStats, SplitStrategy, compact_pst_with_progress,
-    merge_psts_with_progress, ost_to_pst_with_progress, split_pst_with_progress,
-};
+use crate::archive::split::split_pst_with_control;
+use crate::archive::stream::{merge_psts_with_control, ost_to_pst_with_control};
+use crate::archive::{ArchiveProgress, ArchiveStats, SplitStats, SplitStrategy};
 use crate::crypt::CryptMethod;
 use crate::error::MailResult;
 use crate::filter::MailFilter;
@@ -22,6 +22,7 @@ pub struct ArchiveJob<'a, R: RimRead + ?Sized, IO: RimIO + ?Sized> {
     append: bool,
     display_name: String,
     crypt: CryptMethod,
+    cancel: Option<&'a AtomicBool>,
 }
 
 impl<'a, R: RimRead + ?Sized, IO: RimIO + ?Sized> ArchiveJob<'a, R, IO> {
@@ -33,6 +34,7 @@ impl<'a, R: RimRead + ?Sized, IO: RimIO + ?Sized> ArchiveJob<'a, R, IO> {
             append: false,
             display_name: String::from("MailVault Archive"),
             crypt: CryptMethod::Permute,
+            cancel: None,
         }
     }
 
@@ -56,29 +58,28 @@ impl<'a, R: RimRead + ?Sized, IO: RimIO + ?Sized> ArchiveJob<'a, R, IO> {
         self
     }
 
+    /// Attaches a cooperative cancellation flag; setting it to `true` aborts with [`crate::MailError::Cancelled`].
+    pub fn cancel_flag(mut self, flag: &'a AtomicBool) -> Self {
+        self.cancel = Some(flag);
+        self
+    }
+
     pub fn run(self) -> MailResult<ArchiveStats> {
-        ost_to_pst_with_progress(
-            self.src,
-            self.dst,
-            &self.filter,
-            self.append,
-            &self.display_name,
-            self.crypt,
-            |_| {},
-        )
+        self.run_with_progress(|_| {})
     }
 
     pub fn run_with_progress<F: FnMut(&ArchiveProgress<'_>)>(
         self,
         on_progress: F,
     ) -> MailResult<ArchiveStats> {
-        ost_to_pst_with_progress(
+        ost_to_pst_with_control(
             self.src,
             self.dst,
             &self.filter,
             self.append,
             &self.display_name,
             self.crypt,
+            self.cancel,
             on_progress,
         )
     }
@@ -92,6 +93,7 @@ pub struct MergeJob<'a, IO: RimIO + ?Sized> {
     append: bool,
     display_name: String,
     crypt: CryptMethod,
+    cancel: Option<&'a AtomicBool>,
 }
 
 impl<'a, IO: RimIO + ?Sized> MergeJob<'a, IO> {
@@ -103,6 +105,7 @@ impl<'a, IO: RimIO + ?Sized> MergeJob<'a, IO> {
             append: false,
             display_name: String::from("Merged Archive"),
             crypt: CryptMethod::Permute,
+            cancel: None,
         }
     }
 
@@ -131,29 +134,28 @@ impl<'a, IO: RimIO + ?Sized> MergeJob<'a, IO> {
         self
     }
 
-    pub fn run(mut self) -> MailResult<ArchiveStats> {
-        merge_psts_with_progress(
-            &mut self.sources,
-            self.dst,
-            &self.filter,
-            self.append,
-            &self.display_name,
-            self.crypt,
-            |_| {},
-        )
+    /// Attaches a cooperative cancellation flag; setting it to `true` aborts with [`crate::MailError::Cancelled`].
+    pub fn cancel_flag(mut self, flag: &'a AtomicBool) -> Self {
+        self.cancel = Some(flag);
+        self
+    }
+
+    pub fn run(self) -> MailResult<ArchiveStats> {
+        self.run_with_progress(|_| {})
     }
 
     pub fn run_with_progress<F: FnMut(&ArchiveProgress<'_>)>(
         mut self,
         on_progress: F,
     ) -> MailResult<ArchiveStats> {
-        merge_psts_with_progress(
+        merge_psts_with_control(
             &mut self.sources,
             self.dst,
             &self.filter,
             self.append,
             &self.display_name,
             self.crypt,
+            self.cancel,
             on_progress,
         )
     }
@@ -167,6 +169,7 @@ pub struct SplitJob<'a, R: RimRead + ?Sized> {
     display_name: String,
     crypt: CryptMethod,
     overwrite: bool,
+    cancel: Option<&'a AtomicBool>,
 }
 
 impl<'a, R: RimRead + ?Sized> SplitJob<'a, R> {
@@ -178,6 +181,7 @@ impl<'a, R: RimRead + ?Sized> SplitJob<'a, R> {
             display_name: String::from("Split Archive"),
             crypt: CryptMethod::Permute,
             overwrite: false,
+            cancel: None,
         }
     }
 
@@ -202,16 +206,23 @@ impl<'a, R: RimRead + ?Sized> SplitJob<'a, R> {
         self
     }
 
+    /// Attaches a cooperative cancellation flag; setting it to `true` aborts with [`crate::MailError::Cancelled`].
+    pub fn cancel_flag(mut self, flag: &'a AtomicBool) -> Self {
+        self.cancel = Some(flag);
+        self
+    }
+
     pub fn run_with_factory<IO: RimIO, M: FnMut(&str) -> MailResult<IO>>(
         self,
         make_part_io: M,
     ) -> MailResult<SplitStats> {
-        split_pst_with_progress(
+        split_pst_with_control(
             self.src,
             self.strategy,
             &self.filter,
             &self.display_name,
             self.crypt,
+            self.cancel,
             make_part_io,
             |_| {},
         )
@@ -258,6 +269,7 @@ pub struct CompactJob<'a, R: RimRead + ?Sized, IO: RimIO + ?Sized> {
     dst: &'a mut IO,
     filter: MailFilter,
     crypt: CryptMethod,
+    cancel: Option<&'a AtomicBool>,
 }
 
 impl<'a, R: RimRead + ?Sized, IO: RimIO + ?Sized> CompactJob<'a, R, IO> {
@@ -267,6 +279,7 @@ impl<'a, R: RimRead + ?Sized, IO: RimIO + ?Sized> CompactJob<'a, R, IO> {
             dst,
             filter: MailFilter::new(),
             crypt: CryptMethod::Permute,
+            cancel: None,
         }
     }
 
@@ -290,15 +303,34 @@ impl<'a, R: RimRead + ?Sized, IO: RimIO + ?Sized> CompactJob<'a, R, IO> {
         self
     }
 
+    /// Attaches a cooperative cancellation flag; setting it to `true` aborts with [`crate::MailError::Cancelled`].
+    pub fn cancel_flag(mut self, flag: &'a AtomicBool) -> Self {
+        self.cancel = Some(flag);
+        self
+    }
+
     pub fn run(self) -> MailResult<ArchiveStats> {
-        compact_pst_with_progress(self.src, self.dst, &self.filter, self.crypt, |_| {})
+        self.run_with_progress(|_| {})
     }
 
     pub fn run_with_progress<F: FnMut(&ArchiveProgress<'_>)>(
         self,
         on_progress: F,
     ) -> MailResult<ArchiveStats> {
-        compact_pst_with_progress(self.src, self.dst, &self.filter, self.crypt, on_progress)
+        let display_name = {
+            let reader = crate::mapi::MapiStore::open(&mut *self.src)?;
+            reader.display_name.clone()
+        };
+        ost_to_pst_with_control(
+            self.src,
+            self.dst,
+            &self.filter,
+            false,
+            &display_name,
+            self.crypt,
+            self.cancel,
+            on_progress,
+        )
     }
 }
 
@@ -326,13 +358,22 @@ pub fn extract_attachments<R: RimRead + ?Sized>(
     let base = out_dir.as_ref();
     fs::create_dir_all(base)?;
     let mut reader = MapiStore::open(src_io)?;
+    reader.set_read_mode(filter.read_mode);
     let mut stats = ExtractStats::default();
+    let mut folders: Vec<(String, u32)> = Vec::new();
+    let root_nid = reader.ipm_subtree_nid;
+    if !reader.list_message_nids(root_nid)?.is_empty() {
+        folders.push((String::from("Root"), root_nid));
+    }
+    for (p, fi) in reader.walk_folders()? {
+        folders.push((p, fi.nid));
+    }
 
-    for (folder_path, folder_info) in reader.walk_folders()? {
-        if !filter.matches_folder(&folder_path) {
+    for (folder_path, folder_nid) in folders {
+        if folder_path != "Root" && !filter.matches_folder(&folder_path) {
             continue;
         }
-        let nids = match reader.list_message_nids(folder_info.nid) {
+        let nids = match reader.list_message_nids(folder_nid) {
             Ok(n) => n,
             Err(_) if filter.skip_corrupted => {
                 stats.messages_failed += 1;

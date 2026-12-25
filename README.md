@@ -19,7 +19,7 @@ Designed from the ground up for **crash-safe Copy-on-Write writes**, **bounded-m
 
 - **Zero Outlook / Zero C Dependencies**:
   - 100% pure Rust userspace engine: runs identically on **Linux**, **macOS** (Apple Silicon & Intel), and **Windows** — safe inside Docker containers, CI/CD, headless servers, and forensic pipelines.
-- **Full `.pst` Unicode v23 (R/W + Append) & `.ost` 2013–365 v36 (Read)**:
+- **Full `.pst` Unicode v23 (R/W + Append), `.pst` ANSI v14/v15 (Read), & `.ost` 2013–365 v36 (Read)**:
   - Complete `[MS-PST]` NDB (`AMap`/`PMap`/`FMap`/`FPMap` beyond 4 GiB, O(1)-amortized `AMapManager`, CoW `BBT`/`NBT`, `XBLOCK`/`XXBLOCK`, deferred block GC), LTP (`HeapOnNode`, `BTH`, `PropertyContext`, `TableContext`), and MAPI/PIM stack.
   - Real-world Outlook 365 `.ost` v36 support: `"SO"` client magic, 4 KiB pages (24-byte trailers), 512-byte aligned 64 KiB blocks with transparent zlib decompression (`miniz_oxide`), and 14-bit HID addressing.
   - Canonical `[MS-PST]` §2.4.7 Named Property (`0x0061`) merging & property ID remapping across multi-source merges and appends (GUID/Entry/String streams + §2.4.7.6 CRC-32 hash buckets).
@@ -233,7 +233,7 @@ fn dry_run_append(path: &str) -> MailResult<()> {
 | **RFC 5322 `.eml` / MIME** | ✅ | ✅ | — | `EmlChecker` | ✅ | Multipart, RFC 2047, RFC 2231 `filename*=`, Base64, QP, UTF-8 & Win-1252, `message/rfc822`; S/MIME decryption not included. |
 | **RFC 4155 `.mbox`** | ✅ | ✅ | ✅ | `MboxChecker` | Core helpers | MBOXRD `From ` / `>From ` escaping; streaming file I/O helpers require `std`. |
 | **`Maildir` (`cur`/`new`/`tmp`)** | ✅ | ✅ | ✅ | `MaildirChecker` | `std` only | Preserves `:2,S` read/unread flags & nested folder hierarchies; filesystem-backed. |
-| **Outlook `.pst` ANSI (v14/v15)** | 🚧 | — | — | 🚧 | — | Legacy Outlook 97–2002 32-bit format (planned). |
+| **Outlook `.pst` ANSI (v14/v15)** | ✅ | — | — | `PstChecker` | ✅ | Read-only (32-bit `ib`/`bid`, 12 B trailers); migrate directly to Unicode v23 via `archive` / `compact`. |
 
 ### MAPI & PIM Fidelity
 

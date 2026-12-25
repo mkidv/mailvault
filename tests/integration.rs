@@ -884,3 +884,189 @@ fn test_named_props_remapping_on_merge_and_streaming_attachment_extract() {
         .path();
     assert_eq!(std::fs::read(extracted_file).unwrap(), big_payload);
 }
+
+#[test]
+fn test_v080_owned_store_lazy_read_exchange_smtp_root_items_and_cancel() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use mailvault::ltp::{PT_UNICODE, RawProp, encode_utf16le};
+    use mailvault::mapi::props::PR_SENDER_SMTP_ADDRESS;
+
+    let mut io = SparseRimIO::new(4 * 1024 * 1024);
+    let big_att: Vec<u8> = (0..40_000).map(|i| (i % 241) as u8).collect();
+    let root_msg_nid: u32;
+    {
+        let mut s = MapiStoreMut::create(&mut io, "v080 Test", CryptMethod::Permute).unwrap();
+        let root_nid = s.ipm_subtree_nid;
+        let mut root_msg = MapiMessage::new("\u{0001}\u{0004}RE: Exchange Mail")
+            .sender("Alice", "/O=EXCHANGELABS/OU=EXCHANGE/CN=ALICE")
+            .to("Bob", "bob@mki.dev")
+            .body_plain("Root item body")
+            .attachment(MapiAttachment::new(
+                "report.bin",
+                "application/octet-stream",
+                big_att.clone(),
+            ))
+            .message_id("<root-1@mki.dev>");
+        root_msg.extra_props.insert(
+            PR_SENDER_SMTP_ADDRESS,
+            RawProp::new(PT_UNICODE, encode_utf16le("alice@mki.dev")),
+        );
+        root_msg_nid = s.add_message(root_nid, &root_msg).unwrap();
+        s.flush().unwrap();
+    }
+
+    // 1. Owned MapiStore<SparseRimIO> (no lifetime borrow!) + clean subject + Exchange SMTP + lazy read
+    let mut owned_store = MapiStore::open(io).unwrap();
+    let lazy = owned_store.read_message_lazy(root_msg_nid).unwrap();
+    assert_eq!(lazy.subject, "RE: Exchange Mail");
+    assert_eq!(lazy.sender_email.as_deref(), Some("alice@mki.dev"));
+    assert_eq!(lazy.attachments.len(), 1);
+    assert!(lazy.attachments[0].size_bytes.unwrap_or(0) >= big_att.len() as u32);
+    assert!(matches!(
+        lazy.attachments[0].data,
+        AttachmentDataRef::StreamBid(_)
+    ));
+
+    // Bounded attachment preview helper
+    assert!(
+        owned_store
+            .read_attachment_bytes(&lazy.attachments[0].data, 1024)
+            .is_err()
+    );
+    let preview = owned_store
+        .read_attachment_bytes(&lazy.attachments[0].data, 64 * 1024)
+        .unwrap();
+    assert_eq!(preview, big_att);
+
+    let mut io = owned_store.into_inner();
+
+    // 2. Cooperative cancellation via cancel_flag
+    let cancel = AtomicBool::new(true);
+    let mut cancelled_dst = SparseRimIO::new(4 * 1024 * 1024);
+    let err = ArchiveJob::new(&mut io, &mut cancelled_dst)
+        .cancel_flag(&cancel)
+        .run()
+        .unwrap_err();
+    assert!(matches!(err, MailError::Cancelled));
+
+    // 3. Streaming PST -> PST copy preserves root-level items & large attachments without Vec<u8> buffering
+    cancel.store(false, Ordering::Relaxed);
+    let mut dst = SparseRimIO::new(4 * 1024 * 1024);
+    let stats = ArchiveJob::new(&mut io, &mut dst)
+        .cancel_flag(&cancel)
+        .run()
+        .unwrap();
+    assert_eq!(stats.messages_copied, 1);
+    assert_eq!(stats.attachments_copied, 1);
+    assert_checker_clean(&mut dst);
+
+    let mut dst_store = MapiStore::open(&mut dst).unwrap();
+    let dst_root = dst_store.ipm_subtree_nid;
+    let root_nids = dst_store.list_message_nids(dst_root).unwrap();
+    assert_eq!(root_nids.len(), 1);
+    let copied = dst_store.read_message(root_nids[0]).unwrap();
+    assert_eq!(copied.subject, "RE: Exchange Mail");
+    assert_eq!(copied.attachments[0].data, big_att);
+}
+
+#[test]
+fn test_ansi_pst_v14_read_and_check() {
+    use mailvault::crc::{compute_crc, compute_sig};
+    use mailvault::ndb::NdbReader;
+    use mailvault::ndb::amap::PTYPE_AMAP;
+    use mailvault::ndb::block::block_disk_size_for;
+    use mailvault::ndb::btree::{PTYPE_BBT, PTYPE_NBT};
+    use mailvault::ndb::header::{
+        CLIENT_MAGIC, FIRST_AMAP_OFFSET, HEADER_SENTINEL, HEADER_SIZE, NDB_MAGIC, PstFormat,
+        VER_ANSI_14,
+    };
+
+    let mut io = SparseRimIO::new(256 * 1024);
+
+    // 1. ANSI 512-byte AMap page at FIRST_AMAP_OFFSET (0x4400)
+    let mut amap_page = [0u8; 512];
+    amap_page[500] = PTYPE_AMAP;
+    amap_page[501] = PTYPE_AMAP;
+    let amap_crc = compute_crc(&amap_page[..500]);
+    amap_page[508..512].copy_from_slice(&amap_crc.to_le_bytes());
+    io.write_at(FIRST_AMAP_OFFSET, &amap_page).unwrap();
+
+    // 2. ANSI data block with 12-byte BLOCKTRAILER
+    let payload = b"Hello from Outlook 97-2002 ANSI PST v14!";
+    let blk_ib = 0x5000u32;
+    let blk_bid = 4u32;
+    let disk_sz = block_disk_size_for(payload.len(), PstFormat::Ansi14);
+    let mut blk_raw = vec![0u8; disk_sz];
+    blk_raw[..payload.len()].copy_from_slice(payload);
+    let t_off = disk_sz - 12;
+    blk_raw[t_off..t_off + 2].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+    blk_raw[t_off + 2..t_off + 4]
+        .copy_from_slice(&compute_sig(blk_ib as u64, blk_bid as u64).to_le_bytes());
+    blk_raw[t_off + 4..t_off + 8].copy_from_slice(&blk_bid.to_le_bytes());
+    let blk_crc = compute_crc(&blk_raw[..payload.len()]);
+    blk_raw[t_off + 8..t_off + 12].copy_from_slice(&blk_crc.to_le_bytes());
+    io.write_at(blk_ib as u64, &blk_raw).unwrap();
+
+    // 3. ANSI BBT leaf page (12-byte BBTENTRY, 12-byte PAGETRAILER at 500..512)
+    let bbt_ib = 0x6000u32;
+    let bbt_bid = 1u32;
+    let mut bbt_page = [0u8; 512];
+    bbt_page[0..4].copy_from_slice(&blk_bid.to_le_bytes());
+    bbt_page[4..8].copy_from_slice(&blk_ib.to_le_bytes());
+    bbt_page[8..10].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+    bbt_page[10..12].copy_from_slice(&2u16.to_le_bytes());
+    bbt_page[496] = 1; // cEnt
+    bbt_page[497] = 41; // cEntMax
+    bbt_page[498] = 12; // cbEnt (ANSI BBTENTRY)
+    bbt_page[499] = 0; // cLevel
+    bbt_page[500] = PTYPE_BBT;
+    bbt_page[501] = PTYPE_BBT;
+    bbt_page[502..504].copy_from_slice(&compute_sig(bbt_ib as u64, bbt_bid as u64).to_le_bytes());
+    bbt_page[504..508].copy_from_slice(&bbt_bid.to_le_bytes());
+    let bbt_crc = compute_crc(&bbt_page[..500]);
+    bbt_page[508..512].copy_from_slice(&bbt_crc.to_le_bytes());
+    io.write_at(bbt_ib as u64, &bbt_page).unwrap();
+
+    // 4. ANSI NBT leaf page (16-byte NBTENTRY, 12-byte PAGETRAILER at 500..512)
+    let nbt_ib = 0x6200u32;
+    let nbt_bid = 2u32;
+    let mut nbt_page = [0u8; 512];
+    nbt_page[0..4].copy_from_slice(&0x4004u32.to_le_bytes());
+    nbt_page[4..8].copy_from_slice(&blk_bid.to_le_bytes());
+    nbt_page[8..12].copy_from_slice(&0u32.to_le_bytes());
+    nbt_page[12..16].copy_from_slice(&0u32.to_le_bytes());
+    nbt_page[496] = 1;
+    nbt_page[497] = 31;
+    nbt_page[498] = 16; // cbEnt (ANSI NBTENTRY)
+    nbt_page[499] = 0;
+    nbt_page[500] = PTYPE_NBT;
+    nbt_page[501] = PTYPE_NBT;
+    nbt_page[502..504].copy_from_slice(&compute_sig(nbt_ib as u64, nbt_bid as u64).to_le_bytes());
+    nbt_page[504..508].copy_from_slice(&nbt_bid.to_le_bytes());
+    let nbt_crc = compute_crc(&nbt_page[..500]);
+    nbt_page[508..512].copy_from_slice(&nbt_crc.to_le_bytes());
+    io.write_at(nbt_ib as u64, &nbt_page).unwrap();
+
+    // 5. ANSI v14 Header (512 bytes, padded to HEADER_SIZE)
+    let mut hdr = [0u8; HEADER_SIZE];
+    hdr[0..4].copy_from_slice(&NDB_MAGIC.to_le_bytes());
+    hdr[8..10].copy_from_slice(&CLIENT_MAGIC.to_le_bytes());
+    hdr[10..12].copy_from_slice(&VER_ANSI_14.to_le_bytes());
+    hdr[12..14].copy_from_slice(&14u16.to_le_bytes());
+    // ANSI ROOT at 164..204
+    hdr[168..172].copy_from_slice(&0x8000u32.to_le_bytes()); // ibFileEof
+    hdr[172..176].copy_from_slice(&(FIRST_AMAP_OFFSET as u32).to_le_bytes()); // ibAMapLast
+    hdr[184..188].copy_from_slice(&nbt_bid.to_le_bytes());
+    hdr[188..192].copy_from_slice(&nbt_ib.to_le_bytes());
+    hdr[192..196].copy_from_slice(&bbt_bid.to_le_bytes());
+    hdr[196..200].copy_from_slice(&bbt_ib.to_le_bytes());
+    hdr[460] = HEADER_SENTINEL;
+    hdr[461] = 0; // CryptMethod::None
+    let crc_partial = compute_crc(&hdr[8..479]);
+    hdr[4..8].copy_from_slice(&crc_partial.to_le_bytes());
+    io.write_at(0, &hdr).unwrap();
+
+    let mut reader = NdbReader::open(&mut io).unwrap();
+    assert!(reader.format.is_ansi());
+    assert_eq!(reader.read_node_data(0x4004).unwrap(), payload);
+}

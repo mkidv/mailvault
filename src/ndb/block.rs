@@ -45,13 +45,14 @@ pub const fn block_disk_size(cb: usize) -> usize {
 }
 
 /// Computes the total aligned disk size for a data block of `cb` payload bytes for `format`.
+/// - ANSI v14/v15: 12-byte trailer, 64-byte alignment
 /// - Unicode v23: 16-byte trailer, 64-byte alignment
 /// - OST 2013+ (v36): 24-byte trailer, 512-byte alignment
 #[inline]
 pub const fn block_disk_size_for(cb: usize, format: PstFormat) -> usize {
     let raw = (cb + format.block_trailer_size()) as u64;
     match format {
-        PstFormat::Unicode23 => align64(raw) as usize,
+        PstFormat::Ansi14 | PstFormat::Unicode23 => align64(raw) as usize,
         PstFormat::Ost2013 => align512(raw) as usize,
     }
 }
@@ -101,7 +102,17 @@ pub fn read_raw_block<R: RimRead + ?Sized>(
     io.read_at(ib, &mut raw)?;
 
     let trailer_off = disk_size - format.block_trailer_size();
-    let trailer = BlockTrailer::from_bytes(&raw[trailer_off..trailer_off + BLOCK_TRAILER_SIZE]);
+    let trailer = if format.is_ansi() {
+        let t = &raw[trailer_off..trailer_off + 12];
+        BlockTrailer {
+            cb: u16::from_le_bytes(t[0..2].try_into().unwrap()),
+            w_sig: u16::from_le_bytes(t[2..4].try_into().unwrap()),
+            bid: u32::from_le_bytes(t[4..8].try_into().unwrap()) as u64,
+            dw_crc: u32::from_le_bytes(t[8..12].try_into().unwrap()),
+        }
+    } else {
+        BlockTrailer::from_bytes(&raw[trailer_off..trailer_off + BLOCK_TRAILER_SIZE])
+    };
     if trailer.cb != cb {
         return Err(PstError::Corrupted("block trailer cb mismatch"));
     }
@@ -190,9 +201,13 @@ pub struct SiEntry {
     pub bid: u64,
 }
 
-/// Parses an `XBLOCK` (`cLevel = 1`) or `XXBLOCK` (`cLevel = 2`) payload.
-/// Returns `(c_level, total_len, child_bids)`.
+/// Parses an `XBLOCK` (`cLevel = 1`) or `XXBLOCK` (`cLevel = 2`) payload (Unicode 8-byte BIDs).
 pub fn parse_xblock(data: &[u8]) -> PstResult<(u8, u32, Vec<u64>)> {
+    parse_xblock_for(data, PstFormat::Unicode23)
+}
+
+/// Parses an `XBLOCK` / `XXBLOCK` payload for `format` (4-byte BIDs for ANSI, 8-byte for Unicode/OST).
+pub fn parse_xblock_for(data: &[u8], format: PstFormat) -> PstResult<(u8, u32, Vec<u64>)> {
     if data.len() < 8 {
         return Err(PstError::Corrupted("XBLOCK too short"));
     }
@@ -205,14 +220,20 @@ pub fn parse_xblock(data: &[u8]) -> PstResult<(u8, u32, Vec<u64>)> {
     }
     let c_ent = u16::from_le_bytes(data[2..4].try_into().unwrap()) as usize;
     let lcb_total = u32::from_le_bytes(data[4..8].try_into().unwrap());
-    let needed = 8 + c_ent * 8;
+    let stride = if format.is_ansi() { 4 } else { 8 };
+    let needed = 8 + c_ent * stride;
     if data.len() < needed {
         return Err(PstError::Corrupted("XBLOCK truncated"));
     }
     let mut bids = Vec::with_capacity(c_ent);
     for i in 0..c_ent {
-        let off = 8 + i * 8;
-        bids.push(u64::from_le_bytes(data[off..off + 8].try_into().unwrap()));
+        let off = 8 + i * stride;
+        let bid = if format.is_ansi() {
+            u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) as u64
+        } else {
+            u64::from_le_bytes(data[off..off + 8].try_into().unwrap())
+        };
+        bids.push(bid);
     }
     Ok((c_level, lcb_total, bids))
 }
@@ -250,9 +271,15 @@ pub enum SubnodeBlock {
     Intermediate(Vec<SiEntry>),
 }
 
-/// Parses an `SLBLOCK` (`cLevel = 0`) or `SIBLOCK` (`cLevel = 1`) payload.
+/// Parses an `SLBLOCK` (`cLevel = 0`) or `SIBLOCK` (`cLevel = 1`) payload (Unicode).
 pub fn parse_subnode_block(data: &[u8]) -> PstResult<SubnodeBlock> {
-    if data.len() < 8 {
+    parse_subnode_block_for(data, PstFormat::Unicode23)
+}
+
+/// Parses an `SLBLOCK` or `SIBLOCK` payload for `format` (ANSI 12B/8B entries or Unicode 24B/16B entries).
+pub fn parse_subnode_block_for(data: &[u8], format: PstFormat) -> PstResult<SubnodeBlock> {
+    let hdr_len = if format.is_ansi() { 4 } else { 8 };
+    if data.len() < hdr_len {
         return Err(PstError::Corrupted("subnode block too short"));
     }
     if data[0] != BTYPE_SUBNODE {
@@ -260,40 +287,76 @@ pub fn parse_subnode_block(data: &[u8]) -> PstResult<SubnodeBlock> {
     }
     let c_level = data[1];
     let c_ent = u16::from_le_bytes(data[2..4].try_into().unwrap()) as usize;
-    // bytes 4..8 are dwPadding in Unicode
     match c_level {
         0 => {
-            let needed = 8 + c_ent * 24;
-            if data.len() < needed {
-                return Err(PstError::Corrupted("SLBLOCK truncated"));
+            if format.is_ansi() {
+                let needed = 4 + c_ent * 12;
+                if data.len() < needed {
+                    return Err(PstError::Corrupted("ANSI SLBLOCK truncated"));
+                }
+                let mut entries = Vec::with_capacity(c_ent);
+                for i in 0..c_ent {
+                    let off = 4 + i * 12;
+                    let nid = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+                    let bid_data =
+                        u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap()) as u64;
+                    let bid_sub =
+                        u32::from_le_bytes(data[off + 8..off + 12].try_into().unwrap()) as u64;
+                    entries.push(SlEntry {
+                        nid,
+                        bid_data,
+                        bid_sub,
+                    });
+                }
+                Ok(SubnodeBlock::Leaf(entries))
+            } else {
+                let needed = 8 + c_ent * 24;
+                if data.len() < needed {
+                    return Err(PstError::Corrupted("SLBLOCK truncated"));
+                }
+                let mut entries = Vec::with_capacity(c_ent);
+                for i in 0..c_ent {
+                    let off = 8 + i * 24;
+                    let nid = u64::from_le_bytes(data[off..off + 8].try_into().unwrap()) as u32;
+                    let bid_data = u64::from_le_bytes(data[off + 8..off + 16].try_into().unwrap());
+                    let bid_sub = u64::from_le_bytes(data[off + 16..off + 24].try_into().unwrap());
+                    entries.push(SlEntry {
+                        nid,
+                        bid_data,
+                        bid_sub,
+                    });
+                }
+                Ok(SubnodeBlock::Leaf(entries))
             }
-            let mut entries = Vec::with_capacity(c_ent);
-            for i in 0..c_ent {
-                let off = 8 + i * 24;
-                let nid = u64::from_le_bytes(data[off..off + 8].try_into().unwrap()) as u32;
-                let bid_data = u64::from_le_bytes(data[off + 8..off + 16].try_into().unwrap());
-                let bid_sub = u64::from_le_bytes(data[off + 16..off + 24].try_into().unwrap());
-                entries.push(SlEntry {
-                    nid,
-                    bid_data,
-                    bid_sub,
-                });
-            }
-            Ok(SubnodeBlock::Leaf(entries))
         }
         1 => {
-            let needed = 8 + c_ent * 16;
-            if data.len() < needed {
-                return Err(PstError::Corrupted("SIBLOCK truncated"));
+            if format.is_ansi() {
+                let needed = 4 + c_ent * 8;
+                if data.len() < needed {
+                    return Err(PstError::Corrupted("ANSI SIBLOCK truncated"));
+                }
+                let mut entries = Vec::with_capacity(c_ent);
+                for i in 0..c_ent {
+                    let off = 4 + i * 8;
+                    let nid = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+                    let bid = u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap()) as u64;
+                    entries.push(SiEntry { nid, bid });
+                }
+                Ok(SubnodeBlock::Intermediate(entries))
+            } else {
+                let needed = 8 + c_ent * 16;
+                if data.len() < needed {
+                    return Err(PstError::Corrupted("SIBLOCK truncated"));
+                }
+                let mut entries = Vec::with_capacity(c_ent);
+                for i in 0..c_ent {
+                    let off = 8 + i * 16;
+                    let nid = u64::from_le_bytes(data[off..off + 8].try_into().unwrap()) as u32;
+                    let bid = u64::from_le_bytes(data[off + 8..off + 16].try_into().unwrap());
+                    entries.push(SiEntry { nid, bid });
+                }
+                Ok(SubnodeBlock::Intermediate(entries))
             }
-            let mut entries = Vec::with_capacity(c_ent);
-            for i in 0..c_ent {
-                let off = 8 + i * 16;
-                let nid = u64::from_le_bytes(data[off..off + 8].try_into().unwrap()) as u32;
-                let bid = u64::from_le_bytes(data[off + 8..off + 16].try_into().unwrap());
-                entries.push(SiEntry { nid, bid });
-            }
-            Ok(SubnodeBlock::Intermediate(entries))
         }
         _ => Err(PstError::Corrupted("invalid subnode block cLevel")),
     }

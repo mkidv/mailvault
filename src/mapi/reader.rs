@@ -43,7 +43,56 @@ pub struct AttachmentStreamRef {
     pub filename: String,
     pub mime_type: String,
     pub content_id: Option<String>,
+    /// Attachment byte size from `PR_ATTACH_SIZE` (`0x0E20`) or inline payload length when available.
+    pub size_bytes: Option<u32>,
     pub data: AttachmentDataRef,
+}
+
+/// Complete MAPI message with lazy attachment references ([`AttachmentStreamRef`]) so callers can
+/// inspect bodies, recipients, headers, and attachment metadata without loading large binary blobs.
+#[derive(Debug, Clone)]
+pub struct MapiMessageLazy {
+    pub nid: u32,
+    pub message_class: String,
+    pub subject: String,
+    pub body_plain: Option<String>,
+    pub body_html: Option<String>,
+    pub sender_name: Option<String>,
+    pub sender_email: Option<String>,
+    pub recipients: Vec<MapiRecipient>,
+    pub attachments: Vec<AttachmentStreamRef>,
+    pub delivery_time: Option<i64>,
+    pub submit_time: Option<i64>,
+    pub message_flags: u32,
+    pub importance: u32,
+    pub sensitivity: u32,
+    pub internet_message_id: Option<String>,
+    pub in_reply_to: Option<String>,
+    pub transport_headers: Option<String>,
+    pub rtf_compressed: Option<Vec<u8>>,
+    pub extra_props: BTreeMap<u16, crate::ltp::RawProp>,
+}
+
+impl MapiMessageLazy {
+    /// Returns the best available Unix timestamp (`delivery_time` or `submit_time`).
+    pub fn timestamp(&self) -> Option<i64> {
+        self.delivery_time.or(self.submit_time)
+    }
+
+    /// Rough byte-size estimate for `PR_MESSAGE_SIZE` / Contents Table.
+    pub fn estimated_size(&self) -> u32 {
+        let mut sz = self.subject.len() * 2;
+        if let Some(b) = &self.body_plain {
+            sz += b.len() * 2;
+        }
+        if let Some(h) = &self.body_html {
+            sz += h.len();
+        }
+        for a in &self.attachments {
+            sz += a.size_bytes.unwrap_or(0) as usize;
+        }
+        sz.max(256) as u32
+    }
 }
 
 /// Controls how [`MapiStore`] reacts to corrupted recipient tables, attachments, or embedded messages.
@@ -56,9 +105,11 @@ pub enum ReadMode {
     BestEffort,
 }
 
-/// Read-only MAPI Store over any `RimRead` storage (`.pst` v23 and `.ost` v23/v36).
-pub struct MapiStore<'a, R: RimRead + ?Sized> {
-    pub ndb: NdbReader<'a, R>,
+/// Read-only MAPI Store over any `RimRead` storage (`.pst` v23, `.pst` ANSI v14/v15, and `.ost` v23/v36).
+///
+/// Accepts either an owned `RimRead` (e.g. `ReadOnlyFileRimIO`) or a mutable borrow (`&mut R`).
+pub struct MapiStore<R: RimRead> {
+    pub ndb: NdbReader<R>,
     pub display_name: String,
     pub record_key: [u8; 16],
     pub ipm_subtree_nid: u32,
@@ -67,9 +118,9 @@ pub struct MapiStore<'a, R: RimRead + ?Sized> {
     pub read_mode: ReadMode,
 }
 
-impl<'a, R: RimRead + ?Sized> MapiStore<'a, R> {
+impl<R: RimRead> MapiStore<R> {
     /// Opens an existing `.pst` or `.ost` file and loads its Message Store metadata.
-    pub fn open(io: &'a mut R) -> PstResult<Self> {
+    pub fn open(io: R) -> PstResult<Self> {
         let mut ndb = NdbReader::open(io)?;
         let store_entry = *ndb
             .get_node(NID_MESSAGE_STORE)
@@ -120,6 +171,11 @@ impl<'a, R: RimRead + ?Sized> MapiStore<'a, R> {
     /// Sets [`Self::read_mode`] in place.
     pub fn set_read_mode(&mut self, mode: ReadMode) {
         self.read_mode = mode;
+    }
+
+    /// Consumes this store and returns the underlying `RimRead` storage.
+    pub fn into_inner(self) -> R {
+        self.ndb.into_inner()
     }
 
     /// Reads folder metadata for `folder_nid`.
@@ -199,6 +255,7 @@ impl<'a, R: RimRead + ?Sized> MapiStore<'a, R> {
                 .cols
                 .get(&PR_SUBJECT)
                 .and_then(|p| decode_prop_string(p.prop_type, &p.data))
+                .map(|s| String::from(clean_mapi_subject(&s)))
                 .unwrap_or_default();
             let delivery = row
                 .cols
@@ -237,16 +294,22 @@ impl<'a, R: RimRead + ?Sized> MapiStore<'a, R> {
             .ok_or(PstError::NotFound("message NID"))?;
         let pc = PropertyContext::read_from_reader(&mut self.ndb, entry.bid_data, entry.bid_sub)?;
         let internet_message_id = pc.get_string(PR_INTERNET_MESSAGE_ID);
-        let subject = pc.get_string(PR_SUBJECT).unwrap_or_default();
+        let subject = pc
+            .get_string(PR_SUBJECT)
+            .map(|s| String::from(clean_mapi_subject(&s)))
+            .unwrap_or_default();
         let message_class = pc
             .get_string(PR_MESSAGE_CLASS)
             .unwrap_or_else(|| String::from("IPM.Note"));
         let sender_name = pc
             .get_string(PR_SENDER_NAME)
             .or_else(|| pc.get_string(PR_SENT_REPRESENTING_NAME));
-        let sender_email = pc
-            .get_string(PR_SENDER_EMAIL_ADDRESS)
-            .or_else(|| pc.get_string(PR_SENT_REPRESENTING_EMAIL_ADDRESS));
+        let sender_email = prefer_smtp_address(
+            pc.get_string(PR_SENDER_SMTP_ADDRESS)
+                .or_else(|| pc.get_string(PR_SENT_REPRESENTING_SMTP_ADDRESS)),
+            pc.get_string(PR_SENDER_EMAIL_ADDRESS)
+                .or_else(|| pc.get_string(PR_SENT_REPRESENTING_EMAIL_ADDRESS)),
+        );
         let delivery = pc
             .get_u64(PR_MESSAGE_DELIVERY_TIME)
             .map(filetime_to_unix_secs);
@@ -334,11 +397,15 @@ impl<'a, R: RimRead + ?Sized> MapiStore<'a, R> {
                         .get(&PR_DISPLAY_NAME)
                         .and_then(|p| decode_prop_string(p.prop_type, &p.data))
                         .unwrap_or_default();
-                    let email_address = row
-                        .cols
-                        .get(&PR_EMAIL_ADDRESS)
-                        .and_then(|p| decode_prop_string(p.prop_type, &p.data))
-                        .unwrap_or_default();
+                    let email_address = prefer_smtp_address(
+                        row.cols
+                            .get(&PR_SMTP_ADDRESS)
+                            .and_then(|p| decode_prop_string(p.prop_type, &p.data)),
+                        row.cols
+                            .get(&PR_EMAIL_ADDRESS)
+                            .and_then(|p| decode_prop_string(p.prop_type, &p.data)),
+                    )
+                    .unwrap_or_default();
                     let addr_type = row
                         .cols
                         .get(&PR_ADDRTYPE)
@@ -503,15 +570,21 @@ impl<'a, R: RimRead + ?Sized> MapiStore<'a, R> {
             message_class: pc
                 .get_string(PR_MESSAGE_CLASS)
                 .unwrap_or_else(|| String::from("IPM.Note")),
-            subject: pc.get_string(PR_SUBJECT).unwrap_or_default(),
+            subject: pc
+                .get_string(PR_SUBJECT)
+                .map(|s| String::from(clean_mapi_subject(&s)))
+                .unwrap_or_default(),
             body_plain: pc.get_string(PR_BODY),
             body_html,
             sender_name: pc
                 .get_string(PR_SENDER_NAME)
                 .or_else(|| pc.get_string(PR_SENT_REPRESENTING_NAME)),
-            sender_email: pc
-                .get_string(PR_SENDER_EMAIL_ADDRESS)
-                .or_else(|| pc.get_string(PR_SENT_REPRESENTING_EMAIL_ADDRESS)),
+            sender_email: prefer_smtp_address(
+                pc.get_string(PR_SENDER_SMTP_ADDRESS)
+                    .or_else(|| pc.get_string(PR_SENT_REPRESENTING_SMTP_ADDRESS)),
+                pc.get_string(PR_SENDER_EMAIL_ADDRESS)
+                    .or_else(|| pc.get_string(PR_SENT_REPRESENTING_EMAIL_ADDRESS)),
+            ),
             recipients,
             attachments,
             delivery_time: pc
@@ -633,16 +706,199 @@ impl<'a, R: RimRead + ?Sized> MapiStore<'a, R> {
                 AttachmentDataRef::Inline(bytes)
             };
 
+            let size_bytes = att_pc.get_u32(PR_ATTACH_SIZE).or(match &data {
+                AttachmentDataRef::Inline(b) => u32::try_from(b.len()).ok(),
+                _ => None,
+            });
+
             out.push(AttachmentStreamRef {
                 att_nid,
                 filename,
                 mime_type,
                 content_id,
+                size_bytes,
                 data,
             });
         }
 
         Ok(out)
+    }
+
+    /// Reads only the recipient table of `message_nid` without loading bodies or attachments.
+    pub fn read_recipients(&mut self, message_nid: u32) -> PstResult<Vec<MapiRecipient>> {
+        let entry = *self
+            .ndb
+            .get_node(message_nid)
+            .ok_or(PstError::NotFound("message NID"))?;
+        let subnodes = self.ndb.read_subnodes(entry.bid_sub)?;
+        let Some(recip_sl) = subnodes.get(&NID_RECIPIENT_TABLE) else {
+            return Ok(Vec::new());
+        };
+        if recip_sl.bid_data == 0 {
+            return Ok(Vec::new());
+        }
+        let tc = match TableContext::read_from_reader(
+            &mut self.ndb,
+            recip_sl.bid_data,
+            recip_sl.bid_sub,
+        ) {
+            Ok(tc) => tc,
+            Err(_) if self.read_mode == ReadMode::BestEffort => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut recipients = Vec::with_capacity(tc.rows.len());
+        for row in tc.rows {
+            let rtype = row
+                .get_u32(PR_RECIPIENT_TYPE)
+                .map(RecipientType::from_mapi)
+                .unwrap_or(RecipientType::To);
+            let display_name = row
+                .cols
+                .get(&PR_DISPLAY_NAME)
+                .and_then(|p| decode_prop_string(p.prop_type, &p.data))
+                .unwrap_or_default();
+            let email_address = prefer_smtp_address(
+                row.cols
+                    .get(&PR_SMTP_ADDRESS)
+                    .and_then(|p| decode_prop_string(p.prop_type, &p.data)),
+                row.cols
+                    .get(&PR_EMAIL_ADDRESS)
+                    .and_then(|p| decode_prop_string(p.prop_type, &p.data)),
+            )
+            .unwrap_or_default();
+            let addr_type = row
+                .cols
+                .get(&PR_ADDRTYPE)
+                .and_then(|p| decode_prop_string(p.prop_type, &p.data))
+                .unwrap_or_else(|| String::from("SMTP"));
+            recipients.push(MapiRecipient {
+                recipient_type: rtype,
+                display_name,
+                email_address,
+                addr_type,
+            });
+        }
+        Ok(recipients)
+    }
+
+    /// Reads a complete message (metadata, bodies, recipients, headers, Named Properties) with
+    /// **lazy** attachment references ([`AttachmentStreamRef`]), never loading large binary
+    /// attachment blobs into RAM.
+    pub fn read_message_lazy(&mut self, message_nid: u32) -> PstResult<MapiMessageLazy> {
+        let entry = *self
+            .ndb
+            .get_node(message_nid)
+            .ok_or(PstError::NotFound("message NID"))?;
+        let pc = PropertyContext::read_from_reader(&mut self.ndb, entry.bid_data, entry.bid_sub)?;
+        let recipients = self.read_recipients(message_nid)?;
+        let attachments = self.list_message_attachments(message_nid)?;
+
+        let rtf_compressed = pc.get_binary(PR_RTF_COMPRESSED).map(|b| b.to_vec());
+        let mut body_html = pc.get(PR_BODY_HTML).map(|p| {
+            decode_prop_string(p.prop_type, &p.data)
+                .unwrap_or_else(|| String::from_utf8_lossy(&p.data).into_owned())
+        });
+        if body_html.is_none()
+            && let Some(rtf_comp) = &rtf_compressed
+            && let Ok(rtf_raw) = decompress_rtf(rtf_comp)
+        {
+            body_html = extract_html_from_rtf(&rtf_raw);
+        }
+
+        let mut extra_props = BTreeMap::new();
+        for (&pid, raw) in &pc.props {
+            if pid >= 0x8000
+                || matches!(
+                    pid,
+                    PR_START_DATE
+                        | PR_END_DATE
+                        | PR_DISPLAY_NAME
+                        | PR_EMAIL_ADDRESS
+                        | PR_GIVEN_NAME
+                        | PR_SURNAME
+                        | PR_COMPANY_NAME
+                        | PR_TITLE
+                        | PR_BUSINESS_TELEPHONE_NUMBER
+                        | PR_HOME_TELEPHONE_NUMBER
+                        | PR_MOBILE_TELEPHONE_NUMBER
+                        | PR_LOCATION
+                )
+            {
+                extra_props.insert(pid, raw.clone());
+            }
+        }
+
+        Ok(MapiMessageLazy {
+            nid: message_nid,
+            message_class: pc
+                .get_string(PR_MESSAGE_CLASS)
+                .unwrap_or_else(|| String::from("IPM.Note")),
+            subject: pc
+                .get_string(PR_SUBJECT)
+                .map(|s| String::from(clean_mapi_subject(&s)))
+                .unwrap_or_default(),
+            body_plain: pc.get_string(PR_BODY),
+            body_html,
+            sender_name: pc
+                .get_string(PR_SENDER_NAME)
+                .or_else(|| pc.get_string(PR_SENT_REPRESENTING_NAME)),
+            sender_email: prefer_smtp_address(
+                pc.get_string(PR_SENDER_SMTP_ADDRESS)
+                    .or_else(|| pc.get_string(PR_SENT_REPRESENTING_SMTP_ADDRESS)),
+                pc.get_string(PR_SENDER_EMAIL_ADDRESS)
+                    .or_else(|| pc.get_string(PR_SENT_REPRESENTING_EMAIL_ADDRESS)),
+            ),
+            recipients,
+            attachments,
+            delivery_time: pc
+                .get_u64(PR_MESSAGE_DELIVERY_TIME)
+                .map(filetime_to_unix_secs),
+            submit_time: pc.get_u64(PR_CLIENT_SUBMIT_TIME).map(filetime_to_unix_secs),
+            message_flags: pc.get_u32(PR_MESSAGE_FLAGS).unwrap_or(MSGFLAG_READ),
+            importance: pc.get_u32(PR_IMPORTANCE).unwrap_or(1),
+            sensitivity: pc.get_u32(PR_SENSITIVITY).unwrap_or(0),
+            internet_message_id: pc.get_string(PR_INTERNET_MESSAGE_ID),
+            in_reply_to: pc.get_string(PR_IN_REPLY_TO_ID),
+            transport_headers: pc.get_string(PR_TRANSPORT_MESSAGE_HEADERS),
+            rtf_compressed,
+            extra_props,
+        })
+    }
+
+    /// Reads an attachment's payload bytes up to `max_bytes`, failing with
+    /// [`PstError::InvalidOperation`] if the payload exceeds `max_bytes`.
+    pub fn read_attachment_bytes(
+        &mut self,
+        data: &AttachmentDataRef,
+        max_bytes: usize,
+    ) -> PstResult<Vec<u8>> {
+        match data {
+            AttachmentDataRef::Inline(bytes) => {
+                if bytes.len() > max_bytes {
+                    return Err(PstError::InvalidOperation("attachment exceeds max_bytes"));
+                }
+                Ok(bytes.clone())
+            }
+            AttachmentDataRef::Embedded(msg) => {
+                let bytes = crate::eml::write_eml(msg);
+                if bytes.len() > max_bytes {
+                    return Err(PstError::InvalidOperation("attachment exceeds max_bytes"));
+                }
+                Ok(bytes)
+            }
+            AttachmentDataRef::StreamBid(bid) => {
+                let mut stream = self.open_attachment_stream(*bid)?;
+                let total = stream.total_size()?;
+                if total > max_bytes as u64 {
+                    return Err(PstError::InvalidOperation("attachment exceeds max_bytes"));
+                }
+                let mut out = alloc::vec![0u8; total as usize];
+                if !out.is_empty() {
+                    stream.read_at(0, &mut out)?;
+                }
+                Ok(out)
+            }
+        }
     }
 
     /// Opens a leaf-by-leaf [`crate::io_ext::PstBlockRimRead`] stream over a deferred attachment BID.

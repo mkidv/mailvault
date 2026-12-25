@@ -14,15 +14,18 @@ use crate::ndb::amap::{
     verify_map_page,
 };
 use crate::ndb::block::{
-    BTYPE_XBLOCK, block_disk_size_for, is_internal_bid, normalize_bid, parse_xblock, read_raw_block,
+    BTYPE_XBLOCK, block_disk_size_for, is_internal_bid, normalize_bid, parse_xblock_for,
+    read_raw_block,
 };
 use crate::ndb::btree::{BbtEntry, NbtEntry, load_bbt, load_nbt};
 use crate::ndb::header::{PstFormat, PstHeader, VALID_AMAP2};
 use rimio::RimRead;
 
-/// `[MS-PST]` integrity verifier over any `RimRead` storage (`.pst` v23 & `.ost` v36).
-pub struct PstChecker<'a, R: RimRead + ?Sized> {
-    io: &'a mut R,
+/// `[MS-PST]` integrity verifier over any `RimRead` storage (`.pst` v23, `.pst` ANSI v14/v15, and `.ost` v36).
+///
+/// Accepts either an owned `RimRead` or a mutable borrow (`&mut R`).
+pub struct PstChecker<R: RimRead> {
+    io: R,
     header: Option<PstHeader>,
     format: Option<PstFormat>,
     amap: Option<AMapManager>,
@@ -30,8 +33,8 @@ pub struct PstChecker<'a, R: RimRead + ?Sized> {
     nbt: Option<BTreeMap<u32, NbtEntry>>,
 }
 
-impl<'a, R: RimRead + ?Sized> PstChecker<'a, R> {
-    pub fn new(io: &'a mut R) -> Self {
+impl<R: RimRead> PstChecker<R> {
+    pub fn new(io: R) -> Self {
         Self {
             io,
             header: None,
@@ -42,8 +45,13 @@ impl<'a, R: RimRead + ?Sized> PstChecker<'a, R> {
         }
     }
 
+    /// Consumes the checker and returns the underlying `RimRead` storage.
+    pub fn into_inner(self) -> R {
+        self.io
+    }
+
     fn check_header(&mut self, rep: &mut CheckReport) {
-        let header = match PstHeader::read_from(self.io) {
+        let header = match PstHeader::read_from(&mut self.io) {
             Ok(h) => h,
             Err(_) => {
                 rep.push(CheckFinding::err(
@@ -91,7 +99,7 @@ impl<'a, R: RimRead + ?Sized> PstChecker<'a, R> {
         };
 
         if format == PstFormat::Unicode23 {
-            match AMapManager::load(self.io, header.root.ib_file_eof) {
+            match AMapManager::load(&mut self.io, header.root.ib_file_eof) {
                 Ok(amap) => {
                     if header.root.ib_amap_last != amap.ib_amap_last() {
                         rep.push(CheckFinding::err(
@@ -103,7 +111,7 @@ impl<'a, R: RimRead + ?Sized> PstChecker<'a, R> {
                     for (k, page) in pages.iter().enumerate() {
                         if amap_has_fmap(k) {
                             let fmap_ib = page.ib + (2 * crate::ndb::AMAP_PAGE_SIZE) as u64;
-                            if verify_map_page(self.io, fmap_ib, PTYPE_FMAP).is_err() {
+                            if verify_map_page(&mut self.io, fmap_ib, PTYPE_FMAP).is_err() {
                                 rep.push(CheckFinding::err(
                                     "PST.FMAP",
                                     "External FMap page (0x82) is missing or has invalid CRC",
@@ -113,7 +121,7 @@ impl<'a, R: RimRead + ?Sized> PstChecker<'a, R> {
                         }
                         if amap_has_fpmap(k) {
                             let fpmap_ib = page.ib + (3 * crate::ndb::AMAP_PAGE_SIZE) as u64;
-                            if verify_map_page(self.io, fpmap_ib, PTYPE_FPMAP).is_err() {
+                            if verify_map_page(&mut self.io, fpmap_ib, PTYPE_FPMAP).is_err() {
                                 rep.push(CheckFinding::err(
                                     "PST.FPMAP",
                                     "External FPMap page (0x85) is missing or has invalid CRC",
@@ -130,6 +138,19 @@ impl<'a, R: RimRead + ?Sized> PstChecker<'a, R> {
                         "Failed to load or verify AMap pages (invalid ptype or CRC)",
                     ));
                 }
+            }
+        } else if format == PstFormat::Ansi14 {
+            let mut page = [0u8; 512];
+            let amap_ib = header.root.ib_amap_last;
+            if amap_ib == 0
+                || self.io.read_at(amap_ib, &mut page).is_err()
+                || page[500] != PTYPE_AMAP
+                || page[501] != PTYPE_AMAP
+            {
+                rep.push(CheckFinding::err(
+                    "PST.AMAP_ANSI",
+                    "Invalid ANSI (v14/v15) AMap page trailer",
+                ));
             }
         } else if format == PstFormat::Ost2013 {
             let mut page = alloc::vec![0u8; 4096];
@@ -152,7 +173,7 @@ impl<'a, R: RimRead + ?Sized> PstChecker<'a, R> {
             return;
         };
 
-        match load_bbt(self.io, header.root.bref_bbt, format) {
+        match load_bbt(&mut self.io, header.root.bref_bbt, format) {
             Ok(bbt) => self.bbt = Some(bbt),
             Err(_) => rep.push(CheckFinding::err(
                 "PST.BBT",
@@ -160,7 +181,7 @@ impl<'a, R: RimRead + ?Sized> PstChecker<'a, R> {
             )),
         }
 
-        match load_nbt(self.io, header.root.bref_nbt, format) {
+        match load_nbt(&mut self.io, header.root.bref_nbt, format) {
             Ok(nbt) => self.nbt = Some(nbt),
             Err(_) => rep.push(CheckFinding::err(
                 "PST.NBT",
@@ -196,7 +217,7 @@ impl<'a, R: RimRead + ?Sized> PstChecker<'a, R> {
             }
         }
 
-        if let Ok(mut ndb) = NdbReader::open(self.io)
+        if let Ok(mut ndb) = NdbReader::open(&mut self.io)
             && let Some(&store_entry) = ndb.get_node(NID_MESSAGE_STORE)
         {
             match PropertyContext::read_from_reader(
@@ -294,7 +315,7 @@ impl<'a, R: RimRead + ?Sized> PstChecker<'a, R> {
             let max_payload = format.max_block_payload();
             for entry in bbt.values() {
                 let Ok(raw) = read_raw_block(
-                    self.io,
+                    &mut self.io,
                     entry.bref.ib,
                     entry.cb,
                     entry.bref.bid,
@@ -309,7 +330,8 @@ impl<'a, R: RimRead + ?Sized> PstChecker<'a, R> {
                 };
 
                 if is_internal_bid(entry.bref.bid) && raw.first() == Some(&BTYPE_XBLOCK) {
-                    let Ok((c_level, lcb_total, child_bids)) = parse_xblock(&raw) else {
+                    let Ok((c_level, lcb_total, child_bids)) = parse_xblock_for(&raw, format)
+                    else {
                         rep.push(CheckFinding::err(
                             "PST.XBLOCK_PARSE",
                             "Internal XBLOCK/XXBLOCK payload is malformed",
@@ -352,7 +374,7 @@ impl<'a, R: RimRead + ?Sized> PstChecker<'a, R> {
         }
 
         if opts.verify_messages
-            && let Ok(mut reader) = crate::mapi::MapiStore::open(self.io)
+            && let Ok(mut reader) = crate::mapi::MapiStore::open(&mut self.io)
         {
             let folders = match reader.walk_folders() {
                 Ok(f) => f,
@@ -395,7 +417,7 @@ impl<'a, R: RimRead + ?Sized> PstChecker<'a, R> {
     }
 }
 
-impl<R: RimRead + ?Sized> MailChecker for PstChecker<'_, R> {
+impl<R: RimRead> MailChecker for PstChecker<R> {
     fn check(&mut self, opts: &CheckOptions) -> MailResult<CheckReport> {
         self.header = None;
         self.format = None;

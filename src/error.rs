@@ -38,6 +38,8 @@ pub enum MailError {
     OutOfSpace,
     /// Invalid EML / MIME / MBOX / Maildir syntax.
     InvalidFormat(&'static str),
+    /// Operation was cancelled via a cooperative cancellation flag.
+    Cancelled,
 }
 
 /// Alias for backwards ergonomics inside PST/OST modules.
@@ -77,6 +79,7 @@ impl fmt::Display for MailError {
             Self::InvalidOperation(msg) => write!(f, "invalid operation: {msg}"),
             Self::OutOfSpace => write!(f, "archive out of allocatable space"),
             Self::InvalidFormat(msg) => write!(f, "invalid mail format: {msg}"),
+            Self::Cancelled => write!(f, "operation cancelled"),
         }
     }
 }

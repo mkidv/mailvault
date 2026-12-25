@@ -92,8 +92,8 @@ impl TableContext {
     }
 
     /// Reads a Table Context from an `NdbReader` given `(bid_data, bid_sub)`.
-    pub fn read_from_reader<R: RimRead + ?Sized>(
-        ndb: &mut NdbReader<'_, R>,
+    pub fn read_from_reader<R: RimRead>(
+        ndb: &mut NdbReader<R>,
         bid_data: u64,
         bid_sub: u64,
     ) -> PstResult<Self> {

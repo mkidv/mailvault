@@ -72,10 +72,24 @@ fn read_btpage<R: RimRead + ?Sized>(
         return Err(PstError::Corrupted("BTPAGE ptype mismatch"));
     }
 
-    let w_sig = u16::from_le_bytes(buf[trailer_off + 2..trailer_off + 4].try_into().unwrap());
-    let dw_crc = u32::from_le_bytes(buf[trailer_off + 4..trailer_off + 8].try_into().unwrap());
-    let trailer_bid =
-        u64::from_le_bytes(buf[trailer_off + 8..trailer_off + 16].try_into().unwrap());
+    let (w_sig, dw_crc, trailer_bid, crc_len) = if format.is_ansi() {
+        // ANSI PAGETRAILER (12 bytes at 500..512): ptype(1), ptypeRepeat(1), wSig(2), bid(4), dwCRC(4)
+        let w_sig = u16::from_le_bytes(buf[trailer_off + 2..trailer_off + 4].try_into().unwrap());
+        let bid =
+            u32::from_le_bytes(buf[trailer_off + 4..trailer_off + 8].try_into().unwrap()) as u64;
+        let dw_crc = u32::from_le_bytes(buf[trailer_off + 8..trailer_off + 12].try_into().unwrap());
+        (w_sig, dw_crc, bid, 500usize)
+    } else {
+        let w_sig = u16::from_le_bytes(buf[trailer_off + 2..trailer_off + 4].try_into().unwrap());
+        let dw_crc = u32::from_le_bytes(buf[trailer_off + 4..trailer_off + 8].try_into().unwrap());
+        let bid = u64::from_le_bytes(buf[trailer_off + 8..trailer_off + 16].try_into().unwrap());
+        let crc_len = if format.is_ost_2013() {
+            trailer_off
+        } else {
+            496
+        };
+        (w_sig, dw_crc, bid, crc_len)
+    };
 
     let expected_sig = compute_sig(bref.ib, trailer_bid);
     if w_sig != expected_sig {
@@ -86,11 +100,6 @@ fn read_btpage<R: RimRead + ?Sized>(
         });
     }
 
-    let crc_len = if format.is_ost_2013() {
-        trailer_off
-    } else {
-        496
-    };
     let actual_crc = compute_crc(&buf[..crc_len]);
     if dw_crc != actual_crc {
         return Err(PstError::CrcMismatch {
@@ -106,6 +115,13 @@ fn read_btpage<R: RimRead + ?Sized>(
         let c_ent = u16::from_le_bytes(buf[4056..4058].try_into().unwrap()) as usize;
         let cb_ent = buf[4060] as usize;
         let c_level = buf[4061];
+        (c_ent, cb_ent, c_level)
+    } else if format.is_ansi() {
+        // ANSI (v14/v15, 512-byte page):
+        // entries: 0..496, cEnt: u8 @ 496, cEntMax: u8 @ 497, cbEnt: u8 @ 498, cLevel: u8 @ 499
+        let c_ent = buf[496] as usize;
+        let cb_ent = buf[498] as usize;
+        let c_level = buf[499];
         (c_ent, cb_ent, c_level)
     } else {
         // Unicode v23 (512-byte page):
@@ -145,14 +161,24 @@ fn load_bbt_recursive<R: RimRead + ?Sized>(
     }
     let (buf, c_ent, cb_ent, c_level) = read_btpage(io, bref, PTYPE_BBT, format)?;
     if c_level == 0 {
-        if cb_ent < BBTENTRY_SIZE {
+        let min_cb = if format.is_ansi() { 12 } else { BBTENTRY_SIZE };
+        if cb_ent < min_cb {
             return Err(PstError::Corrupted("invalid BBT leaf cbEnt"));
         }
         for i in 0..c_ent {
             let off = i * cb_ent;
-            let entry_bref = Bref::from_bytes(&buf[off..off + 16]);
-            let cb = u16::from_le_bytes(buf[off + 16..off + 18].try_into().unwrap());
-            let c_ref = u16::from_le_bytes(buf[off + 18..off + 20].try_into().unwrap());
+            let (entry_bref, cb, c_ref) = if format.is_ansi() {
+                let bid = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as u64;
+                let ib = u32::from_le_bytes(buf[off + 4..off + 8].try_into().unwrap()) as u64;
+                let cb = u16::from_le_bytes(buf[off + 8..off + 10].try_into().unwrap());
+                let c_ref = u16::from_le_bytes(buf[off + 10..off + 12].try_into().unwrap());
+                (Bref::new(bid, ib), cb, c_ref)
+            } else {
+                let entry_bref = Bref::from_bytes(&buf[off..off + 16]);
+                let cb = u16::from_le_bytes(buf[off + 16..off + 18].try_into().unwrap());
+                let c_ref = u16::from_le_bytes(buf[off + 18..off + 20].try_into().unwrap());
+                (entry_bref, cb, c_ref)
+            };
             let key = entry_bref.bid & !1;
             out.insert(
                 key,
@@ -164,12 +190,20 @@ fn load_bbt_recursive<R: RimRead + ?Sized>(
             );
         }
     } else {
-        if cb_ent < BTENTRY_SIZE {
+        let min_cb = if format.is_ansi() { 12 } else { BTENTRY_SIZE };
+        if cb_ent < min_cb {
             return Err(PstError::Corrupted("invalid BBT intermediate cbEnt"));
         }
         for i in 0..c_ent {
             let off = i * cb_ent;
-            let child_bref = Bref::from_bytes(&buf[off + 8..off + 24]);
+            let child_bref = if format.is_ansi() {
+                Bref::new(
+                    u32::from_le_bytes(buf[off + 4..off + 8].try_into().unwrap()) as u64,
+                    u32::from_le_bytes(buf[off + 8..off + 12].try_into().unwrap()) as u64,
+                )
+            } else {
+                Bref::from_bytes(&buf[off + 8..off + 24])
+            };
             load_bbt_recursive(io, child_bref, format, out, depth + 1)?;
         }
     }
@@ -202,15 +236,27 @@ fn load_nbt_recursive<R: RimRead + ?Sized>(
     }
     let (buf, c_ent, cb_ent, c_level) = read_btpage(io, bref, PTYPE_NBT, format)?;
     if c_level == 0 {
-        if cb_ent < NBTENTRY_SIZE {
+        let min_cb = if format.is_ansi() { 16 } else { NBTENTRY_SIZE };
+        if cb_ent < min_cb {
             return Err(PstError::Corrupted("invalid NBT leaf cbEnt"));
         }
         for i in 0..c_ent {
             let off = i * cb_ent;
-            let nid = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap()) as u32;
-            let bid_data = u64::from_le_bytes(buf[off + 8..off + 16].try_into().unwrap());
-            let bid_sub = u64::from_le_bytes(buf[off + 16..off + 24].try_into().unwrap());
-            let nid_parent = u32::from_le_bytes(buf[off + 24..off + 28].try_into().unwrap());
+            let (nid, bid_data, bid_sub, nid_parent) = if format.is_ansi() {
+                (
+                    u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()),
+                    u32::from_le_bytes(buf[off + 4..off + 8].try_into().unwrap()) as u64,
+                    u32::from_le_bytes(buf[off + 8..off + 12].try_into().unwrap()) as u64,
+                    u32::from_le_bytes(buf[off + 12..off + 16].try_into().unwrap()),
+                )
+            } else {
+                (
+                    u64::from_le_bytes(buf[off..off + 8].try_into().unwrap()) as u32,
+                    u64::from_le_bytes(buf[off + 8..off + 16].try_into().unwrap()),
+                    u64::from_le_bytes(buf[off + 16..off + 24].try_into().unwrap()),
+                    u32::from_le_bytes(buf[off + 24..off + 28].try_into().unwrap()),
+                )
+            };
             out.insert(
                 nid,
                 NbtEntry {
@@ -222,12 +268,20 @@ fn load_nbt_recursive<R: RimRead + ?Sized>(
             );
         }
     } else {
-        if cb_ent < BTENTRY_SIZE {
+        let min_cb = if format.is_ansi() { 12 } else { BTENTRY_SIZE };
+        if cb_ent < min_cb {
             return Err(PstError::Corrupted("invalid NBT intermediate cbEnt"));
         }
         for i in 0..c_ent {
             let off = i * cb_ent;
-            let child_bref = Bref::from_bytes(&buf[off + 8..off + 24]);
+            let child_bref = if format.is_ansi() {
+                Bref::new(
+                    u32::from_le_bytes(buf[off + 4..off + 8].try_into().unwrap()) as u64,
+                    u32::from_le_bytes(buf[off + 8..off + 12].try_into().unwrap()) as u64,
+                )
+            } else {
+                Bref::from_bytes(&buf[off + 8..off + 24])
+            };
             load_nbt_recursive(io, child_bref, format, out, depth + 1)?;
         }
     }

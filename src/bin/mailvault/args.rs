@@ -51,6 +51,9 @@ pub struct FilterArgs {
     /// Skip unreadable/corrupted messages instead of aborting
     #[arg(long)]
     pub skip_corrupted: bool,
+    /// Best-effort recovery: skip unreadable recipients/attachments instead of failing the whole message
+    #[arg(long)]
+    pub best_effort: bool,
 }
 
 impl FilterArgs {
@@ -58,6 +61,7 @@ impl FilterArgs {
         let mut f = MailFilter::new()
             .deduplicate(self.dedup)
             .skip_corrupted(self.skip_corrupted)
+            .best_effort(self.best_effort)
             .unread_only(self.unread_only);
         if let Some(y) = self.year {
             f = f.year(y);
