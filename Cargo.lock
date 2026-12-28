@@ -439,7 +439,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "mailvault"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "clap",
  "colored",
@@ -657,9 +657,9 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rimio"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a3cdaa922984cb68e014e9af0b5b421d20f20ee61bd54121b4719458a28a9c1a"
+checksum = "921fb56f608d12d3335212de75ee486337cc293d4314943489822c92f03d029e"
 dependencies = [
  "memmap2",
  "paste",

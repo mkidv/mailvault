@@ -52,7 +52,7 @@ pub type PstResult<T> = MailResult<T>;
 impl fmt::Display for MailError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(e) => write!(f, "I/O error: {e:?}"),
+            Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::InvalidHeader(msg) => write!(f, "invalid PST/OST header: {msg}"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported PST/OST version wVer={v}"),
             Self::UnsupportedCryptMethod(c) => {
@@ -85,7 +85,14 @@ impl fmt::Display for MailError {
 }
 
 #[cfg(feature = "std")]
-impl std::error::Error for MailError {}
+impl std::error::Error for MailError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 impl From<RimIOError> for MailError {
     #[inline]
@@ -97,7 +104,7 @@ impl From<RimIOError> for MailError {
 #[cfg(feature = "std")]
 impl From<std::io::Error> for MailError {
     #[inline]
-    fn from(_err: std::io::Error) -> Self {
-        Self::Io(RimIOError::Other("std I/O error"))
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(RimIOError::from(err))
     }
 }
